@@ -230,6 +230,15 @@ const PAGE_SIZE: usize = 128;
 mod select;
 pub mod stream;
 
+/// A generated scroll control has an originating element but no DOM node
+/// of its own. Marker groups and their children share a scroll container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollControl {
+    Group(NodeId),
+    Marker { owner: NodeId, target: NodeId },
+    Button { owner: NodeId, index: usize },
+}
+
 /// Live Web Animations endpoints. A missing endpoint uses the
 /// underlying cascaded value, which can change even while paused.
 #[derive(Debug, Clone)]
@@ -242,6 +251,15 @@ pub struct KeyframeSample {
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
+    /// Relative positions of links in scroll-target groups during selector matching.
+    pub scroll_link_states: Arc<IndexMap<NodeId, std::cmp::Ordering>>,
+    /// Logical block-start, inline-start, inline-end and block-end availability.
+    pub scroll_column_target: Arc<IndexMap<NodeId, usize>>,
+    pub scroll_button_enabled: Arc<IndexMap<NodeId, [bool; 4]>>,
+    pub focused_scroll_control: Option<ScrollControl>,
+    pub hovered_scroll_control: Option<ScrollControl>,
+    /// The selected originating element of each scroller's marker group.
+    pub scroll_marker_targets: Arc<IndexMap<NodeId, NodeId>>,
     pub keyframe_samples: Arc<IndexMap<NodeId, IndexMap<String, KeyframeSample>>>,
     /// Current CSS transition samples, separate from author declarations.
     pub transition_samples: Arc<IndexMap<NodeId, IndexMap<String, String>>>,
@@ -273,6 +291,8 @@ pub struct Document {
     fragment_target: Option<std::num::NonZeroU32>,
     /// Elements currently in the popover showing state.
     pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
+    /// Element occupying the document's fullscreen top layer.
+    pub fullscreen_element: Option<NodeId>,
     /// Dialogs currently shown with showModal(), excluding modeless open dialogs.
     pub modal_dialogs: Arc<indexmap::IndexSet<NodeId>>,
     /// Explicit video play/pause requests, separate from content attributes.
@@ -530,9 +550,15 @@ impl Document {
 
     fn same_document_state(&self, other: &Self) -> bool {
         self.fragment_target == other.fragment_target
+            && self.hovered_scroll_control == other.hovered_scroll_control
+            && Arc::ptr_eq(&self.scroll_column_target, &other.scroll_column_target)
+            && Arc::ptr_eq(&self.scroll_button_enabled, &other.scroll_button_enabled)
+            && self.focused_scroll_control == other.focused_scroll_control
+            && Arc::ptr_eq(&self.scroll_marker_targets, &other.scroll_marker_targets)
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
             && Arc::ptr_eq(&self.disabled_stylesheets, &other.disabled_stylesheets)
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
+            && self.fullscreen_element == other.fullscreen_element
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
             && self.is_xml == other.is_xml

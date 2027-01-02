@@ -429,6 +429,32 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         percent[0] += u;
         percent[3] += v;
     }
+    // Scroll containers may shrink their clip, but cannot expose content
+    // outside the scrollport. A border-box origin is ignored in that case.
+    let overflow_clip_margin = cs
+        .extra_properties
+        .get("overflow-clip-margin")
+        .and_then(|value| {
+            use crate::types::OverflowClipMargin;
+            let amount = value
+                .split_ascii_whitespace()
+                .last()?
+                .strip_suffix("px")
+                .and_then(|n| n.parse::<f32>().ok())
+                .unwrap_or(0.);
+            let amount = if cs.overflow_scrollport {
+                amount.min(0.)
+            } else {
+                amount
+            };
+            if value.starts_with("content-box") {
+                Some(OverflowClipMargin::Content(amount))
+            } else if value.starts_with("border-box") {
+                (!cs.overflow_scrollport).then_some(OverflowClipMargin::Border(amount))
+            } else {
+                Some(OverflowClipMargin::Padding(amount))
+            }
+        });
     let drop_shadow = cs.opaque_drop_shadow();
     let clip_path = cs
         .extra_properties
@@ -545,10 +571,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                         .any(|axis| cs.get_property(axis) == "hidden"))),
         clip_axes: ["overflow-x", "overflow-y"]
             .map(|axis| cs.extra_properties.get(axis).is_some_and(|v| v == "clip")),
+        auto_scrollbar: [false; 2],
+        scroll_tracks: [0; 2],
+        ellipsis_rtl: cs.direction == style::Direction::Rtl,
         text_ellipsis: cs
             .extra_properties
             .get("text-overflow")
-            .is_some_and(|v| v == "ellipsis"),
+            .and_then(|v| style::overflow::text_marker(v))
+            .map(|v| crate::bidi::isolated_marker(&v, cs.direction).into()),
         // At small sizes prefer the font's unadjusted spacing for
         // legibility. Explicit normal always requests pair positioning.
         kerning: match cs.extra_properties.get("font-kerning").map(String::as_str) {
@@ -571,10 +601,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
         extras: if clip_path.is_some()
+            || overflow_clip_margin.is_some()
             || corner_radii.is_some()
             || cs.clip_rect.is_some()
             || (cs.overflow_scrollport
                 && matches!(cs.get_property("overflow-x").as_str(), "auto" | "scroll"))
+            || cs.extra_properties.contains_key("scrollbar-color")
             || cs.extra_properties.contains_key("background-clip")
             || cs.background_gradient.is_some()
             || drop_shadow.is_some()
@@ -593,10 +625,17 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                overflow_marker_color: None,
+                overflow_clip_margin,
                 table_captions: None,
                 is_caption: false,
                 table_cell_clips: None,
                 collapsed_corners: None,
+                scrollbar_colors: cs
+                    .extra_properties
+                    .get("scrollbar-color")
+                    .and_then(|v| style::overflow::scrollbar_colors(v, cs.color))
+                    .filter(|_| !style::forced_colors_active()),
                 horizontal_scroll: None,
                 scroll_owner: None,
                 clip_path: clip_path.map(|s| s.as_str().into()),
@@ -668,6 +707,8 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) columns: &'a std::collections::HashMap<dom::NodeId, usize>,
+    pub(crate) auto_scrollbars: &'a std::collections::HashMap<dom::NodeId, [bool; 2]>,
     pub(crate) slots: std::cell::RefCell<HashMap<dom::NodeId, Vec<dom::NodeId>>>,
     pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
@@ -688,6 +729,76 @@ impl BuildCtx<'_> {
             .copied()
             .or_else(|| style.width.zip(style.height))
     }
+}
+
+fn scroll_marker_group(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    scroller: &style::ComputedStyle,
+    bx: &BuildCtx<'_>,
+) -> Option<LayoutBox> {
+    let cs = scroller.marker_group.as_deref()?;
+    let mut group = build_pseudo_box(
+        doc,
+        bx.styles,
+        id,
+        cs,
+        BoxOrigin::ScrollMarkerGroup(id),
+        bx.generated_sizes,
+    )?;
+    apply_ch_lengths(&mut group, cs, bx.measurer);
+    if scroller.column_markers.is_some() {
+        let count = bx.columns.get(&id).copied().unwrap_or(0);
+        let selected = doc
+            .scroll_column_target
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .min(count.saturating_sub(1));
+        for (index, ref marker) in scroller.column_marker_styles(count, selected) {
+            let current = index == selected;
+            if let Some(mut b) = build_pseudo_box(
+                doc,
+                bx.styles,
+                id,
+                marker,
+                BoxOrigin::ColumnMarker(id, index, current),
+                bx.generated_sizes,
+            ) {
+                apply_ch_lengths(&mut b, marker, bx.measurer);
+                group.children.push(b);
+            }
+        }
+    }
+    let targets = style::overflow::marker_targets(doc, bx.styles, id);
+    let selected = doc
+        .scroll_marker_targets
+        .get(&id)
+        .filter(|n| targets.contains(n))
+        .or_else(|| targets.first());
+    for &child in &targets {
+        let s = &bx.styles[&child];
+        let current = Some(&child) == selected;
+        let marker = if current {
+            s.current_marker.as_deref().or(s.scroll_marker.as_deref())
+        } else {
+            s.scroll_marker.as_deref()
+        };
+        if let Some(marker) = marker {
+            if let Some(mut b) = build_pseudo_box(
+                doc,
+                bx.styles,
+                child,
+                marker,
+                BoxOrigin::ScrollMarker(child, current),
+                bx.generated_sizes,
+            ) {
+                apply_ch_lengths(&mut b, marker, bx.measurer);
+                group.children.push(b);
+            }
+        }
+    }
+    Some(group)
 }
 
 /// Build the child boxes for `parent_id`'s children, wrapping runs of inline children in
@@ -765,7 +876,50 @@ pub(crate) fn build_children(
             }
             continue;
         }
+        let start = flat.len();
         build_box(doc, child, layout_parent, bx, &mut flat);
+        if flat.len() > start
+            || styles.get(&child).is_some_and(|s| {
+                !s.display_none
+                    && s.display != style::Display::Contents
+                    && s.scroll_buttons.is_some()
+            })
+        {
+            if let Some(buttons) = styles.get(&child).and_then(|s| s.scroll_buttons.as_deref()) {
+                for (index, button) in buttons.iter().enumerate() {
+                    let Some(cs) = button.as_deref() else {
+                        continue;
+                    };
+                    if let Some(mut button) = build_pseudo_box(
+                        doc,
+                        styles,
+                        child,
+                        cs,
+                        BoxOrigin::ScrollButton(child, index),
+                        bx.generated_sizes,
+                    ) {
+                        apply_ch_lengths(&mut button, cs, bx.measurer);
+                        flat.push(button);
+                    }
+                }
+            }
+            if let Some(scroller) = styles
+                .get(&child)
+                .filter(|s| s.marker_group.is_some() && s.overflow_scrollport)
+            {
+                if let Some(group) = scroll_marker_group(doc, child, scroller, bx) {
+                    if scroller
+                        .extra_properties
+                        .get("scroll-marker-group")
+                        .is_some_and(|v| v.starts_with("before"))
+                    {
+                        flat.insert(start, group);
+                    } else {
+                        flat.push(group);
+                    }
+                }
+            }
+        }
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
@@ -1309,9 +1463,11 @@ pub(crate) fn build_replaced_or_control(
         if let Some(extras) = bx.style.extras.as_mut() {
             bx.style.image_filters = extras.group_filters.take();
         }
-        if is_img && !is_frame {
+        if (is_img || is_canvas || el.tag == "video") && !is_frame {
             bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
                 Some("cover") => Some(ImageFit::Cover),
+                Some("none") => Some(ImageFit::Natural),
+                Some("scale-down") => Some(ImageFit::ScaleDown),
                 Some("contain") => Some(ImageFit::Contain),
                 _ => None,
             };
@@ -1513,6 +1669,9 @@ pub(crate) fn build_replaced_or_control(
     if let Some(label) = input_display_text(el, &textarea_default) {
         let text_field = is_caret_field(el);
         let caret = focused == Some(id) && text_field;
+        if caret {
+            bx.style.text_ellipsis = None;
+        }
         // A submit control's value is one label, even when author styles
         // make its outer box inline-flex. Only editors have a size attribute.
         let single_line =
@@ -1674,7 +1833,12 @@ pub(crate) fn build_pseudo_box(
     }
     // A generated block paints its own background and compositing
     // effects. Its anonymous text runs inherit only the text styling.
-    if matches!(bx.content, BoxContent::Block) {
+    if matches!(bx.content, BoxContent::Block)
+        || matches!(
+            pseudo,
+            BoxOrigin::ColumnMarker(..) | BoxOrigin::ScrollMarker(..) | BoxOrigin::ScrollButton(..)
+        )
+    {
         clear_box_effects(&mut ps);
     }
     let push_text = |text: &str, children: &mut Vec<LayoutBox>| {
@@ -1714,6 +1878,25 @@ pub(crate) fn build_pseudo_box(
         bx.children.push(image);
     }
     push_text(&content_str[start..], &mut bx.children);
+    // Direct text in generated flex and grid containers gets an
+    // anonymous item, just as in a DOM-backed formatting context.
+    if matches!(
+        cs.display,
+        style::Display::Flex
+            | style::Display::InlineFlex
+            | style::Display::Grid
+            | style::Display::InlineGrid
+    ) && !bx.children.is_empty()
+        && bx
+            .children
+            .iter()
+            .all(|c| matches!(c.content, BoxContent::Text(_) | BoxContent::LineBreak))
+    {
+        let children = std::mem::take(&mut bx.children);
+        let mut item = make_anonymous(children);
+        item.style = ps;
+        bx.children.push(item);
+    }
     Some(bx)
 }
 
@@ -1736,6 +1919,10 @@ pub(crate) fn ch_advance(cs: &style::ComputedStyle, measurer: &dyn TextMeasurer)
 }
 
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
+    let expression = cs
+        .width_math
+        .as_deref()
+        .filter(|v| v.contains("ch") && !v.contains('%'));
     if cs.height_ch.is_some()
         || cs.min_height_ch.is_some()
         || cs.max_height_ch.is_some()
@@ -1744,10 +1931,15 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
         || cs.padding_ch != [0.; 4]
         || cs.border_ch != [0.; 4]
         || cs.margin_ch != [0.; 4]
+        || expression.is_some()
     {
         let ch = ch_advance(cs, measurer);
         bx.ch_advance = Some(ch);
-        bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        bx.measured_ch_width = cs.width_ch.map(|n| n * ch).or_else(|| {
+            let mut metrics = style::math::Metrics::current(cs.font_size);
+            metrics.ch = Some(ch as f64);
+            metrics.length(expression?, None).map(|w| w.max(0.))
+        });
         bx.measured_ch_height = cs.height_ch.map(|n| n * ch);
         bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         // The cascade had only the half-em fallback. Correct the physical
@@ -2209,6 +2401,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            ps.auto_scrollbar = bx_ctx.auto_scrollbars.get(&id).copied().unwrap_or_default();
             if let Some(n) = cs.line_height_ch {
                 ps.line_height = Some(n * ch_advance(cs, bx_ctx.measurer));
             }
@@ -2216,7 +2409,7 @@ pub(crate) fn build_box(
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
             let mut propagated_body = false;
-            if ps.clips_overflow || doc.quirks_mode {
+            if ps.has_overflow_clip() || doc.quirks_mode {
                 let at_root = node.parent == Some(doc.root());
                 let primary_body = el.tag.eq_ignore_ascii_case("body")
                     && node.parent.is_some_and(|parent| {
@@ -2229,13 +2422,26 @@ pub(crate) fn build_box(
                     });
                 ps.quirks_body = doc.quirks_mode && primary_body;
                 propagated_body = primary_body
-                    && ps.clips_overflow
+                    && ps.has_overflow_clip()
                     && node
                         .parent
                         .and_then(|id| styles.get(&id))
-                        .is_some_and(|s| s.get_property("overflow") == "visible");
+                        .is_some_and(|s| s.propagates_body_overflow(cs));
                 if at_root || propagated_body {
-                    ps.clips_overflow = false;
+                    ps.clips_overflow = crate::contains_paint(cs);
+                    ps.clip_axes = [false; 2];
+                }
+            }
+            if ps.clips_overflow && cs.overflow_scrollport {
+                let [x, y] = cs.scrollbar_tracks(ps.auto_scrollbar);
+                let g = cs.scrollbar_gutters(false, ps.auto_scrollbar);
+                let rtl = cs.direction == style::Direction::Rtl;
+                let horizontal = cs.writing_mode == style::WritingMode::HorizontalTb;
+                if x {
+                    ps.scroll_tracks[0] = if !horizontal && rtl { -g.top } else { g.bottom } as i8;
+                }
+                if y {
+                    ps.scroll_tracks[1] = if horizontal && rtl { -g.left } else { g.right } as i8;
                 }
             }
             // A transparent wrapper can disappear during inline flattening. When
@@ -2379,6 +2585,7 @@ pub(crate) fn build_box(
                         _ => break,
                     }
                     first.first_line_color = Some(color);
+                    first.first_line_font = cs.first_line_font.clone();
                     first.first_line_background = cs.first_line_background;
                     container = first;
                 }

@@ -404,7 +404,7 @@ pub fn set_manual_scroll_restoration(manual: bool) {
 pub fn take_pending_scroll_x() -> Option<f32> {
     with_data(|d| d.scroll_x.take())
 }
-pub(crate) fn set_pending_scroll_x(x: f32) {
+pub fn set_pending_scroll_x(x: f32) {
     with_data(|d| d.scroll_x = Some(x));
 }
 pub fn take_pending_scroll() -> Option<f32> {

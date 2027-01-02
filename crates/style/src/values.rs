@@ -7,6 +7,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryContainer {
     pub names: String,
+    pub anchored: bool,
+    pub fallback: Option<Arc<str>>,
     pub size: (Option<f32>, Option<f32>),
     pub font_size: f32,
     pub variables: Arc<HashMap<String, String>>,
@@ -485,6 +487,8 @@ pub struct ComputedStyle {
     pub extra_properties: HashMap<String, String>,
     /// Candidate styles for named position fallbacks, evaluated only on overflow.
     pub position_tries: Option<Arc<[ComputedStyle]>>,
+    /// Named fallback for an anchored container with definite geometry.
+    pub anchored_fallback: Option<Arc<str>>,
     /// `direction` / `writing-mode` (both inherited); used for the CSSOM resolved value of insets.
     pub direction: Direction,
     pub writing_mode: WritingMode,
@@ -860,15 +864,26 @@ pub struct ComputedStyle {
     /// Style for the first typographic letter, applied when building inline runs.
     pub first_letter: Option<Box<ComputedStyle>>,
     pub first_line_height: Option<f32>,
+    pub first_line_font: Option<std::sync::Arc<FirstLineFont>>,
     /// Applied after line breaking to text inheriting the block foreground.
     pub first_line_color: Option<Rgba>,
     pub first_line_background: Option<Rgba>,
     pub first_line_align: VerticalAlign,
     /// Present for modal dialogs, including a transparent backdrop.
     pub modal_backdrop: Option<Rgba>,
+    pub fullscreen: bool,
+    pub absolute_backdrop: bool,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
+    /// Generated boxes for a scroll container and its marked descendants.
+    pub scroll_buttons: Option<Box<[Option<Box<ComputedStyle>>; 4]>>,
+    pub marker_group: Option<Box<ComputedStyle>>,
+    pub scroll_marker: Option<Box<ComputedStyle>>,
+    pub current_marker: Option<Box<ComputedStyle>>,
+    /// Normal and current styles of a generated column marker.
+    pub column_snap_align: Option<Box<str>>,
+    pub column_markers: Option<Box<[Option<Box<ComputedStyle>>; 2]>>,
     /// Computed style of the `::after` pseudo-element (see [`before`](Self::before)).
     pub after: Option<Box<ComputedStyle>>,
 
@@ -1385,4 +1400,14 @@ impl Default for TransformOrigin {
             offset: (0., 0.),
         }
     }
+}
+
+/// Font changes applied to the first formatted line, before measuring runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FirstLineFont {
+    pub size: f32,
+    pub weight: f32,
+    pub italic: bool,
+    pub height: Option<f32>,
+    pub family: Option<String>,
 }

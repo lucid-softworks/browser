@@ -332,9 +332,65 @@ fn control(ctx: &mut Ctx, el: &Value, op: &str, args: &[Value]) -> Js {
     scroll::reveal_selection(ctx, el, end as usize)?;
     Ok(result)
 }
+/// Fullscreen is a document top-layer transition. It never changes the
+/// operating system's window mode or hides host browser controls.
+fn fullscreen(ctx: &mut Ctx, element: Option<&Value>) -> Js {
+    let state = host_state(ctx);
+    let target = if let Some(el) = element {
+        let id = aria::receiver(ctx, el)?;
+        if !flag(ctx, el, "isConnected")?
+            || tag(ctx, el) == "dialog"
+            || state.doc.borrow().open_popovers.contains(&id)
+            || !navigator::consume_activation(ctx)?
+        {
+            return Err(ctx.make_error(
+                "TypeError",
+                "Fullscreen requires an eligible connected element and user activation",
+            ));
+        }
+        Some(id)
+    } else {
+        if state.doc.borrow().fullscreen_element.is_none() {
+            return Err(ctx.make_error("TypeError", "Document is not fullscreen"));
+        }
+        None
+    };
+    let previous = state.doc.borrow().fullscreen_element;
+    if previous != target {
+        state.doc.borrow_mut().fullscreen_element = target;
+        state.bump_dom_version();
+        let notify = ctx.new_native_fn(
+            "",
+            0,
+            Rc::new(move |ctx, _, _| {
+                let doc = global(ctx, "document")?;
+                let mut receiver = doc.clone();
+                if let Some(id) = target.or(previous) {
+                    if host_state(ctx).doc.borrow().in_document(id) {
+                        receiver = call(ctx, "__nodeFor", &[Num(id.0 as f64)])?;
+                    }
+                }
+                let change = event(
+                    ctx,
+                    "Event",
+                    "fullscreenchange",
+                    &[("bubbles", Bool(true)), ("composed", Bool(true))],
+                )?;
+                invoke(ctx, &receiver, "dispatchEvent", &[change])
+            }),
+        );
+        call(ctx, "setTimeout", &[notify, Num(0.)])?;
+    }
+    Ok(Undefined)
+}
+
 fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     let v = arg(args, 0);
     match op {
+        "requestFullscreen" | "exitFullscreen" => {
+            let result = fullscreen(ctx, (op == "requestFullscreen").then_some(&el));
+            promise(ctx, result)
+        }
         "click" => click(ctx, &el),
         "checkVisibility" => {
             aria::receiver(ctx, &el)?;
@@ -375,7 +431,8 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     for (kind,names) in [
-        ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
+        ("Document","exitFullscreen"),
+        ("Element","requestFullscreen click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
         ("HTMLInputElement","stepUp stepDown setSelectionRange select"),
         ("HTMLTextAreaElement","setSelectionRange select"),
         ("HTMLElement","pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
@@ -394,6 +451,19 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }
     }
+    let document = prototype(ctx, "Document")?;
+    let get = ctx.new_native_fn(
+        "get fullscreenElement",
+        0,
+        Rc::new(|ctx, _, _| {
+            let current = host_state(ctx).doc.borrow().fullscreen_element;
+            match current {
+                Some(id) => call(ctx, "__nodeFor", &[Num(id.0 as f64)]),
+                None => Ok(Null),
+            }
+        }),
+    );
+    ctx.define_accessor_value(&document, "fullscreenElement", Some(get), None, true);
     tables::install(ctx)?;
     activation::forms::install_collection(ctx)?;
     let ctor = ctx.new_native_fn("Option", 0, Rc::new(controls::option));

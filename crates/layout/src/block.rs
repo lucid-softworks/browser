@@ -144,6 +144,8 @@ pub(crate) fn collapse_block_edges(
 ) {
     if cs.display != style::Display::Block
         || (cs.overflow_scrollport && !propagated_overflow)
+        || cs.line_clamp.is_some()
+        || cs.auto_line_clamp()
         || matches!(cs.display_detail, Some("flow-root" | "flow-root list-item"))
         || cs.column_count.is_some()
         || cs.column_width.is_some()
@@ -469,6 +471,7 @@ pub(crate) fn layout_block_with_basis(
         measurer,
         None,
         BlockBasis {
+            shares_flow: false,
             width: basis_width,
             definite_height: containing.height > 0.,
             fit_button: false,
@@ -481,6 +484,7 @@ pub(crate) fn layout_block_with_basis(
 // block used to resolve percentage sizes.
 #[derive(Clone, Copy)]
 struct BlockBasis {
+    shares_flow: bool,
     width: f32,
     definite_height: bool,
     // Only normal block flow sizes the control here. Flex and grid
@@ -488,6 +492,15 @@ struct BlockBasis {
     fit_button: bool,
     // A vertical block in normal horizontal flow has an intrinsic physical width.
     vertical_block: bool,
+}
+
+/// Reserve the scrollport's inline gutters while laying out descendants.
+/// Callers retain the outer rectangle for background and border painting.
+pub(crate) fn inset_scrollport(client: &mut Rect, gutter: style::Edges) {
+    client.x += gutter.left;
+    client.y += gutter.top;
+    client.width = (client.width - gutter.left - gutter.right).max(0.);
+    client.height = (client.height - gutter.top - gutter.bottom).max(0.);
 }
 
 fn layout_block_beside_floats(
@@ -717,6 +730,14 @@ fn layout_block_beside_floats(
         height: definite_content_h.unwrap_or(0.0),
     };
 
+    // Size descendants against the scrollport. Keep the authored outer
+    // dimensions intact, including when flex sizing measures a box again.
+    let gutter = style_of(boxx, styles)
+        .filter(|_| boxx.style.clips_overflow)
+        .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
+        .unwrap_or_default();
+    inset_scrollport(&mut boxx.dimensions.content, gutter);
+
     // List-item marker: pull a leading `Marker` child out of normal flow so it doesn't flow into the
     // content as a word. Positioned (in `place_marker`) once content height is known. Boxed +
     // `#[inline(never)]` helpers so the recursive `layout_block` frame stays small.
@@ -734,6 +755,44 @@ fn layout_block_beside_floats(
     // block for its absolutely-positioned descendants. Update the context's `positioned` rect to
     // this box's padding box for children.
     let mut child_ctx = ctx.for_children(boxx, styles);
+    boxx.clamp_lines = 0;
+    boxx.was_clamped = false;
+    if basis.shares_flow {
+        child_ctx.clamp = ctx.clamp.map(|mut clamp| {
+            if let Some(end) = &mut clamp.end {
+                // At a column break adjoining margins are truncated. A trailing
+                // margin alone cannot force content into an overflow column.
+                let fragmented = styles.get(&clamp.owner).is_some_and(|owner| {
+                    owner.column_count.is_some() || owner.column_width.is_some()
+                });
+                *end -=
+                    padding.bottom + border.bottom + if fragmented { 0. } else { margin.bottom };
+            }
+            clamp
+        });
+    }
+    if let Some((owner, cs)) = boxx
+        .node
+        .zip(style_of(boxx, styles))
+        .filter(|(_, cs)| cs.line_clamp.is_some() || cs.auto_line_clamp())
+    {
+        let mut end = None;
+        if cs.auto_line_clamp() {
+            let limit = clamp_height(
+                boxx,
+                definite_content_h.unwrap_or(f32::INFINITY),
+                containing.height,
+                styles,
+            );
+            end = limit.is_finite().then_some(y + limit);
+        }
+        child_ctx.clamp = Some(crate::sizing::LineClamp {
+            owner,
+            remaining: cs.line_clamp.unwrap_or(u32::MAX),
+            end,
+            more: false,
+        });
+    }
     if child_ctx.parent_flow.0 != style::WritingMode::HorizontalTb
         && ctx.parent_flow.0 == style::WritingMode::HorizontalTb
         && definite_content_h.is_none()
@@ -782,7 +841,7 @@ fn layout_block_beside_floats(
     }
     let establishes_cb = position_of(boxx, styles) != style::Position::Static
         || style_of(boxx, styles).is_some_and(crate::contains_paint);
-    if establishes_cb {
+    if establishes_cb || style_of(boxx, styles).is_some_and(crate::sizing::isolates_layout) {
         child_ctx.positioned_grid = None;
         child_ctx.positioned = boxx.dimensions.padding_box();
         child_ctx.defer_stretch = definite_content_h.is_none();
@@ -887,7 +946,19 @@ fn layout_block_beside_floats(
                         || (matches!(c.content, BoxContent::Image(_) | BoxContent::Widget(_))
                             && image_is_block(c, styles))
                 });
-                if any_block {
+                if any_block
+                    && child_ctx
+                        .clamp
+                        .is_some_and(|c| Some(c.owner) == boxx.node && c.end.is_some())
+                {
+                    layout_height_clamp(
+                        boxx,
+                        child_ctx,
+                        styles,
+                        measurer,
+                        definite_content_h.is_none(),
+                    )
+                } else if any_block {
                     layout_block_children_with_floats(
                         boxx,
                         child_ctx,
@@ -915,6 +986,13 @@ fn layout_block_beside_floats(
         }
     };
 
+    if gutter != style::Edges::default() {
+        boxx.dimensions.content.x = x;
+        boxx.dimensions.content.y = y;
+        boxx.dimensions.content.width = content_width;
+        boxx.dimensions.content.height = definite_content_h.unwrap_or(0.);
+    }
+    let content_height = content_height + gutter.top + gutter.bottom;
     // An empty vertical block has no columns. Its auto block size is
     // zero before min/max constraints, even with a definite inline size.
     if child_ctx.parent_flow.0 != style::WritingMode::HorizontalTb
@@ -1346,6 +1424,7 @@ fn vertical_block_children(
             local.inherit_floats(&floats);
             local.translate(-inline, -block);
             let basis = BlockBasis {
+                shares_flow: true,
                 width: containing.width,
                 definite_height: containing.height > 0.,
                 fit_button: false,
@@ -1509,6 +1588,44 @@ fn continuation_after_float(
     (x + intrinsic_width(next, styles, measurer) <= right).then_some((rect.y, x - left))
 }
 
+/// A rejected block can move the clamp point back onto the preceding
+/// line. Reflow with that line budget so the marker participates in wrapping.
+/// A break after an independent formatting context has no inline marker.
+#[inline(never)]
+fn layout_height_clamp(
+    boxx: &mut LayoutBox,
+    mut ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    auto_height: bool,
+) -> f32 {
+    let original = boxx.children.clone();
+    let height = layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    let last = boxx.children.iter().rev().find(|child| {
+        !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+    });
+    if boxx.was_clamped
+        && boxx.clamp_lines > 0
+        && last.is_some_and(|child| {
+            child.clamp_lines > 0
+                && !child.was_clamped
+                && !child.style.clips_overflow
+                && !style_of(child, styles).is_some_and(|s| {
+                    s.display_detail == Some("flow-root") || crate::sizing::isolates_layout(s)
+                })
+        })
+    {
+        if let Some(clamp) = &mut ctx.clamp {
+            clamp.remaining = boxx.clamp_lines;
+        }
+        boxx.children = original;
+        boxx.clamp_lines = 0;
+        boxx.was_clamped = false;
+        return layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    }
+    height
+}
+
 fn layout_block_children_with_floats(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -1577,12 +1694,28 @@ fn layout_block_children_with_floats(
     if let Some(outer) = outer.as_deref() {
         floats.inherit_floats(outer);
     }
-    for child in &mut boxx.children {
+    let last_flow = ctx.clamp.and_then(|_| {
+        boxx.children
+            .iter()
+            .rposition(|child| !is_out_of_flow(child, styles) && !child.style.is_legend)
+    });
+    let mut first_hidden = None;
+    for (index, child) in boxx.children.iter_mut().enumerate() {
         if is_out_of_flow(child, styles) {
             continue; // resolved separately; takes no space in flow
         }
         if child.style.is_legend {
             continue; // already laid out in the block-start border above
+        }
+        let mut ctx = ctx;
+        if let Some(clamp) = &mut ctx.clamp {
+            clamp.remaining = clamp.remaining.saturating_sub(boxx.clamp_lines);
+            if boxx.was_clamped || clamp.remaining == 0 {
+                first_hidden = Some(index);
+                boxx.was_clamped = true;
+                break;
+            }
+            clamp.more |= last_flow.is_some_and(|last| last > index);
         }
 
         if let Some(cs) = style_of(child, styles) {
@@ -1738,6 +1871,7 @@ fn layout_block_children_with_floats(
             resolve_padding(child, cs, content.width);
         }
         let mut alignment_width = containing.width;
+        let mut shares_flow = matches!(child.content, BoxContent::Anonymous);
         match &child.content {
             BoxContent::Block => {
                 let display = display_of(child, styles);
@@ -1748,11 +1882,19 @@ fn layout_block_children_with_floats(
                     || child.style.clips_overflow
                     || style_of(child, styles).is_some_and(|s| {
                         matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
+                            || s.line_clamp.is_some()
+                            || s.auto_line_clamp()
                             || crate::sizing::isolates_layout(s)
                             || s.contain_width
                             || s.contain_height
                     });
+                shares_flow = block
+                    && !independent
+                    && !child.anonymous_table
+                    && !style_of(child, styles)
+                        .is_some_and(|cs| cs.line_clamp.is_some() || cs.auto_line_clamp());
                 let basis = BlockBasis {
+                    shares_flow,
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
@@ -1913,6 +2055,32 @@ fn layout_block_children_with_floats(
                 );
             }
         }
+        // An independent context is atomic. For a same-flow block the
+        // minimum used height may likewise exclude every internal break.
+        if ctx.clamp.and_then(|c| c.end).is_some_and(|end| {
+            matches!(child.content, BoxContent::Block)
+                && cursor_y
+                    + child_top_margin
+                    + child.dimensions.border_box().height
+                    + child.dimensions.margin.bottom
+                    > end + 0.01
+                && (!shares_flow
+                    || style_of(child, styles).is_some_and(|s| {
+                        s.height.is_some() || s.min_height.is_some() || s.contain_height
+                    }))
+        }) {
+            first_hidden = Some(index);
+            boxx.was_clamped = true;
+            break;
+        }
+        if ctx.clamp.is_some() && shares_flow {
+            boxx.clamp_lines = boxx.clamp_lines.saturating_add(child.clamp_lines);
+            boxx.was_clamped |= child.was_clamped;
+            if child.was_clamped && child.clamp_lines == 0 {
+                first_hidden = Some(index);
+                break;
+            }
+        }
         offset_split(child);
         // A run of empty inline boxes produces no line box. Leave its
         // position after the preceding margin without breaking adjacency.
@@ -2017,6 +2185,15 @@ fn layout_block_children_with_floats(
     }
     // at_start stays true across a chain of empty, adjoining blocks. Record
     // that result for the parent instead of walking the subtree again.
+    if let Some(first) = first_hidden {
+        // Out-of-flow siblings whose containing block survives the clamp are
+        // still positioned in the normal positioned-descendant pass.
+        let mut index = 0;
+        boxx.children.retain(|child| {
+            index += 1;
+            index <= first || is_out_of_flow(child, styles)
+        });
+    }
     boxx.children_collapse_through = at_start
         && style_of(boxx, styles).is_some_and(|s| {
             s.display == style::Display::Block
@@ -2070,6 +2247,9 @@ fn layout_block_children_with_floats(
     // when the block also contains in-flow children.
     let bottom = if let Some(parent) = outer {
         floats.export_local_to(parent);
+        cursor_y
+    } else if ctx.clamp.is_some_and(|c| Some(c.owner) == boxx.node) {
+        // Floats still narrow the lines, but do not add clearance at a clamp.
         cursor_y
     } else {
         floats.max_bottom(cursor_y)
@@ -2211,8 +2391,64 @@ pub(crate) fn layout_multicol(
     {
         return layout_block_children(boxx, ctx, styles, measurer);
     }
+    // In the continuous layout pass the last allowed fragment ends
+    // after all the available columns, not at the first column break.
+    let mut ctx = ctx;
+    if let Some(clamp) = &mut ctx.clamp {
+        if let Some(end) = &mut clamp.end {
+            *end += n.saturating_sub(1) as f32 * content.height;
+        }
+    }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
+    // Direct inline content forms one continuous sequence of line boxes.
+    // Wrap at the column width before distributing whole lines into columns.
+    if content.height > 0.
+        && n > 1
+        && !boxx.children.is_empty()
+        && boxx.children.iter().all(|b| {
+            matches!(
+                b.content,
+                BoxContent::Text(_) | BoxContent::Inline | BoxContent::LineBreak
+            )
+        })
+    {
+        let line = cs
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(cs.font_size, cs.font_family.as_deref()));
+        let stride = if line > 0. {
+            (content.height / line).floor().max(1.) * line
+        } else {
+            content.height
+        };
+        if let Some(clamp) = &mut ctx.clamp {
+            if Some(clamp.owner) == boxx.node && clamp.end.is_some() {
+                clamp.end = Some(content.y + stride * n as f32);
+            }
+        }
+        boxx.dimensions.content.width = col_width;
+        let extent = layout_inline_children(
+            boxx,
+            text_align_of(boxx.node, styles),
+            text_indent_of(boxx, styles),
+            ctx,
+            styles,
+            measurer,
+            None,
+        );
+        boxx.dimensions.content = content;
+        for child in &mut boxx.children {
+            let col = ((child.dimensions.content.y - content.y) / stride)
+                .floor()
+                .max(0.);
+            translate_layout_subtree(child, col * (col_width + gap), -col * stride);
+        }
+        boxx.column_geometry = Some((
+            (extent / stride).ceil().clamp(1., 1024.) as usize,
+            col_width + gap,
+        ));
+        return extent.min(content.height);
+    }
     let avoids_column_break = |s: &style::ComputedStyle| {
         s.extra_properties
             .get("break-inside")
@@ -2238,6 +2474,7 @@ pub(crate) fn layout_multicol(
         let extent = layout_block_children(boxx, ctx, styles, measurer);
         boxx.dimensions.content = content;
         let columns = (extent / content.height).ceil().clamp(1., 1024.) as usize;
+        boxx.column_geometry = Some((columns, col_width + gap));
         balance_column_set(
             &mut boxx.children,
             0,
@@ -2376,6 +2613,14 @@ pub(crate) fn layout_multicol(
             && (wrapped_rows
                 || matches!(ccs.display, style::Display::Grid | style::Display::Block)
                 || ccs.column_count.is_some());
+        if col + 1 >= n
+            && cs.auto_line_clamp()
+            && (prev_break_after
+                || (ccs.break_before_column && col_y[col] > col_top)
+                || (fragment_rows && col_y[col] >= end))
+        {
+            break;
+        }
         if col + 1 < n
             && (prev_break_after
                 || (ccs.break_before_column && col_y[col] > col_top)
@@ -2428,6 +2673,14 @@ pub(crate) fn layout_multicol(
         prev_break_after = ccs.break_after_column;
     }
     let bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
+    let count = if content.height > 0. {
+        ((bottom - content.y) / content.height)
+            .ceil()
+            .clamp(1., 1024.) as usize
+    } else {
+        1
+    };
+    boxx.column_geometry = Some((count.max(col + 1), col_width + gap));
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
 }
@@ -2455,6 +2708,12 @@ fn inline_containing_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Rect {
     let mut area = parent.dimensions.padding_box();
+    if let Some(cs) = style_of(parent, styles).filter(|_| parent.style.clips_overflow) {
+        inset_scrollport(
+            &mut area,
+            cs.scrollbar_gutters(false, parent.style.auto_scrollbar),
+        );
+    }
     if display_of(parent, styles) != style::Display::Inline
         || !matches!(parent.content, BoxContent::Block)
     {
@@ -2725,6 +2984,7 @@ fn layout_float_child(
             measurer,
             None,
             BlockBasis {
+                shares_flow: false,
                 width: content.width,
                 definite_height: content.height > 0.,
                 fit_button: false,
@@ -3186,7 +3446,15 @@ pub(crate) fn resolve_out_of_flow(
                 };
                 // Fixed boxes resolve explicit insets against the viewport,
                 // but auto inset pairs still use their normal-flow position.
-                let cb = if position == style::Position::Fixed {
+                let cb = if style_of(child, styles).is_some_and(|s| s.fullscreen) {
+                    let (width, height, _) = style::viewport_metrics();
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        width,
+                        height,
+                    }
+                } else if position == style::Position::Fixed {
                     ctx.fixed
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)
@@ -3762,6 +4030,12 @@ fn layout_position_candidate(
         height: explicit_h.unwrap_or(0.0),
     };
 
+    let outer = boxx.dimensions.content;
+    let gutter = style_of(boxx, styles)
+        .filter(|_| boxx.style.clips_overflow && !replaced)
+        .map(|cs| cs.scrollbar_gutters(false, boxx.style.auto_scrollbar))
+        .unwrap_or_default();
+    inset_scrollport(&mut boxx.dimensions.content, gutter);
     // This box is itself positioned, so it's the containing block for its abs descendants.
     let child_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
@@ -3815,6 +4089,10 @@ fn layout_position_candidate(
             }
         }
     };
+    if gutter != style::Edges::default() {
+        boxx.dimensions.content = outer;
+    }
+    let content_height = content_height + gutter.top + gutter.bottom;
     // For replaced content the build-time height already honors CSS `height`; otherwise CSS
     // `height` overrides the content-derived height.
     let final_height = if replaced {

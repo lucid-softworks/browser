@@ -357,7 +357,7 @@ impl OverlayScrollbars {
 }
 
 impl LayoutCache {
-    fn clamp_scroll_x(&self, x: f32) -> f32 {
+    pub(crate) fn clamp_scroll_x(&self, x: f32) -> f32 {
         let range = (self.content_w - self.dw as f32).max(0.);
         if self.root.viewport_reversed_x {
             x.clamp(-range, 0.)
@@ -2967,6 +2967,7 @@ impl Engine {
             },
             linked_styles: Vec::new(),
             inline_fragments: geometry.fragments,
+            flow_ends: geometry.flow_ends,
             image_requests,
             rects: list,
             applied_scroll: self

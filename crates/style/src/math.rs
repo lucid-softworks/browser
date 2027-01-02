@@ -37,6 +37,7 @@ pub fn numeric(s: &str) -> Option<(f64, &str)> {
 pub struct Metrics {
     pub fs: f64,
     pub ch: Option<f64>,
+    pub lh: Option<f64>,
     pub rfs: f64,
     pub vw: f64,
     pub vh: f64,
@@ -56,7 +57,7 @@ impl Metrics {
             "ex" => self.fs * 0.5,
             "rex" => self.rfs * 0.5,
             "rem" => self.rfs,
-            "lh" => self.fs * 1.2,
+            "lh" => self.lh.unwrap_or(self.fs * 1.2),
             "rlh" => self.rfs * 1.2,
             "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" | "lvi" | "dvi" => self.vw / 100.,
             "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" | "lvb" | "dvb" => self.vh / 100.,
@@ -625,6 +626,7 @@ pub fn transform_value(input: &str) -> Option<TransformValue> {
     let metrics = Metrics {
         fs: unavailable,
         ch: None,
+        lh: None,
         rfs: unavailable,
         vw: unavailable,
         vh: unavailable,
@@ -682,6 +684,7 @@ pub fn image_resolution(s: &str) -> Option<String> {
         vw: f64::NAN,
         vh: f64::NAN,
         ch: None,
+        lh: None,
     };
     let Quantity::Resolution(n) = parse(&typed, metrics)? else {
         return None;
@@ -877,6 +880,7 @@ impl Metrics {
     pub fn current(font_size: f32) -> Self {
         Self {
             ch: None,
+            lh: None,
             fs: font_size.into(),
             rfs: crate::root_em().into(),
             vw: crate::assumed_viewport_width().into(),
@@ -929,6 +933,7 @@ fn typed_division_requires_compatible_dimensions() {
 fn units_and_precedence() {
     let m = Metrics {
         ch: None,
+        lh: None,
         fs: 12.,
         rfs: 16.,
         vw: 1000.,
