@@ -60,7 +60,7 @@ pub(super) fn shape(
     if !text.chars().all(|ch| {
         (ch.script() == script || matches!(ch.script(), Script::Inherited | Script::Common))
             && !(rtl && ch.is_numeric())
-            && face.base.has_glyph(ch)
+            && face.lookup_glyph_index(ch) != 0
     }) {
         return None;
     }
@@ -120,7 +120,8 @@ mod tests {
         let Some(font) = SystemFont::load() else {
             return;
         };
-        if !font.font_for('ب').base.has_glyph('ا') || font.font_for('ب').outline.is_none() {
+        if font.font_for('ب').lookup_glyph_index('ا') == 0 || font.font_for('ب').outline.is_none()
+        {
             return;
         }
         let mut positions = Vec::new();
@@ -153,7 +154,9 @@ mod tests {
     fn bundled_shan_label_shapes_left_to_right_with_matching_advances() {
         let label = "ၽႃႇသႃႇတႆး";
         let face = super::super::bundled::lookup('ၽ').unwrap();
-        assert!("ၽႃႇသႃႇတႆးၼႃႈလိၵ်ႈ".chars().all(|ch| face.base.has_glyph(ch)));
+        assert!("ၽႃႇသႃႇတႆးၼႃႈလိၵ်ႈ"
+            .chars()
+            .all(|ch| face.lookup_glyph_index(ch) != 0));
         let font = SystemFont::from_bytes(
             include_bytes!("../../../desktop/assets/Inter-Regular.ttf").to_vec(),
         )

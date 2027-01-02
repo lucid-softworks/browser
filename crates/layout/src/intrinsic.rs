@@ -261,11 +261,21 @@ pub(crate) fn intrinsic_width_for(
             w + edges
         };
     }
-    // With both a preferred column width and count, max-content must
-    // accommodate all the columns and their intervening gutters.
-    if let Some((cs, width, count)) = style_of(boxx, styles)
+    // Intrinsic widths include reserved scrollbar space. A definite
+    // width above already includes it within the specified box.
+    let edges = if boxx.style.clips_overflow {
+        style_of(boxx, styles).map_or(edges, |s| {
+            let gutters = s.scrollbar_gutters(false, boxx.style.auto_scrollbar);
+            edges + gutters.left + gutters.right
+        })
+    } else {
+        edges
+    };
+    // A fixed count with automatic column widths reserves the
+    // intrinsic size of one column per track plus intervening gutters.
+    if let Some((cs, count)) = style_of(boxx, styles)
         .filter(|cs| {
-            !minimum
+            (!minimum || cs.column_width.is_none())
                 && !matches!(
                     cs.display,
                     style::Display::Grid
@@ -274,10 +284,33 @@ pub(crate) fn intrinsic_width_for(
                         | style::Display::InlineFlex
                 )
         })
-        .and_then(|cs| Some((cs, cs.column_width?, cs.column_count?)))
+        .and_then(|cs| Some((cs, cs.column_count?)))
+        .filter(|(cs, _)| {
+            cs.column_width.is_some() || cs.writing_mode == style::WritingMode::HorizontalTb
+        })
     {
         let count = count.max(1) as f32;
-        let preferred = width * count + (count - 1.) * cs.column_gap;
+        // A preferred column width cannot shrink an unbreakable
+        // contribution when computing the multicol max-content width.
+        let measure_min = minimum || cs.column_width.is_some();
+        let width = boxx
+            .children
+            .iter()
+            .filter(|child| {
+                !is_out_of_flow(child, styles)
+                    && !style_of(child, styles).is_some_and(|s| s.column_span_all)
+            })
+            .map(|child| {
+                let m = child.dimensions.margin;
+                intrinsic_width_for(child, styles, measurer, measure_min) + m.left + m.right
+            })
+            .fold(cs.column_width.unwrap_or_default(), f32::max);
+        let gap = if cs.column_gap_normal {
+            cs.font_size
+        } else {
+            cs.column_gap
+        };
+        let preferred = width * count + (count - 1.) * gap;
         let spanner = boxx
             .children
             .iter()
@@ -306,12 +339,104 @@ pub(crate) fn intrinsic_width_for(
     if let Some(cs) = style_of(boxx, styles)
         .filter(|s| matches!(s.display, style::Display::Grid | style::Display::InlineGrid))
     {
+        if cs.grid_lanes
+            && cs.writing_mode != style::WritingMode::HorizontalTb
+            && !cs.grid_template_columns.is_empty()
+            && cs.grid_template_rows.is_empty()
+            && !cs
+                .extra_properties
+                .get("grid-lanes-direction")
+                .is_some_and(|v| v.starts_with("row"))
+        {
+            // In vertical column lanes the packing axis is physical x.
+            if let Some(width) = crate::grid::intrinsic_row_lane_width(
+                boxx,
+                cs,
+                cs.grid_template_columns.len(),
+                styles,
+                measurer,
+                minimum,
+            ) {
+                return edges + width;
+            }
+        }
+        // A vertical row-flow grid fills its inherited columns before
+        // adding implicit rows along the physical width.
+        if !cs.grid_lanes
+            && cs.writing_mode != style::WritingMode::HorizontalTb
+            && cs
+                .grid_template_rows
+                .iter()
+                .all(|t| matches!(t, style::TrackSize::Auto))
+            && cs
+                .extra_properties
+                .get("grid-template-columns")
+                .is_some_and(|v| v.starts_with("subgrid"))
+            && !cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column"))
+        {
+            let rows = crate::grid::placement_to_cell(cs.grid_row, style::MAX_GRID_TRACKS).1;
+            let mut items = boxx
+                .children
+                .iter()
+                .filter(|c| !is_out_of_flow(c, styles))
+                .collect::<Vec<_>>();
+            items.sort_by_key(|c| style_of(c, styles).map_or(0, |s| s.order));
+            return edges
+                + crate::grid::intrinsic_flow_columns(&items, cs, rows, minimum, styles, measurer);
+        }
         let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
             (&cs.grid_template_columns, cs.column_gap)
         } else {
             (&cs.grid_template_rows, cs.row_gap)
         };
         if !tracks.is_empty() {
+            // In vertical writing modes logical row contributions
+            // determine the physical intrinsic width. Row flow fills
+            // the available columns before advancing to another row.
+            let column_flow = cs
+                .extra_properties
+                .get("grid-auto-flow")
+                .is_some_and(|v| v.starts_with("column"));
+            let columns = cs.grid_template_columns.len();
+            if cs.writing_mode != style::WritingMode::HorizontalTb
+                && !cs.grid_lanes
+                && (column_flow || columns > 0 && boxx.children.len() <= tracks.len() * columns)
+                && tracks.iter().all(|t| {
+                    matches!(
+                        t,
+                        style::TrackSize::MinContent
+                            | style::TrackSize::MaxContent
+                            | style::TrackSize::Auto
+                    )
+                })
+                && boxx.children.iter().all(|child| {
+                    style_of(child, styles)
+                        .is_none_or(|s| s.grid_column.is_none() && s.grid_row.is_none())
+                })
+            {
+                let mut widths = vec![0f32; tracks.len()];
+                for (i, child) in boxx
+                    .children
+                    .iter()
+                    .filter(|c| !is_out_of_flow(c, styles))
+                    .enumerate()
+                {
+                    let row = if column_flow {
+                        i % tracks.len()
+                    } else {
+                        i / columns
+                    };
+                    let m = child.dimensions.margin;
+                    let min = tracks[row] == style::TrackSize::MinContent
+                        || minimum && tracks[row] == style::TrackSize::Auto;
+                    let width = intrinsic_width_for(child, styles, measurer, min);
+                    widths[row] = widths[row].max(width + m.left + m.right);
+                }
+                return edges + widths.iter().sum::<f32>() + gap * (tracks.len() - 1) as f32;
+            }
             // The fixed list alone can omit implicit columns created by
             // items placed beyond an intrinsic auto-repeat.
             if cs.width_fit_content
@@ -325,6 +450,40 @@ pub(crate) fn intrinsic_width_for(
                 {
                     return edges + width;
                 }
+            }
+            // With indefinite available space, the largest base size
+            // divided by its flex factor sets the common flex fraction.
+            // A factor below one is treated as one for this calculation.
+            if tracks
+                .iter()
+                .any(|t| matches!(t,style::TrackSize::MinFr(min,_) if *min>0.))
+                && tracks
+                    .iter()
+                    .all(|t| matches!(t, style::TrackSize::MinFr(..) | style::TrackSize::Px(_)))
+                && cs.grid_patterns[0]
+                    .as_ref()
+                    .is_none_or(|p| p.repeat.is_none())
+            {
+                let fraction = if minimum {
+                    0.
+                } else {
+                    tracks
+                        .iter()
+                        .map(|t| match t {
+                            style::TrackSize::MinFr(min, f) => min / f.max(1.),
+                            _ => 0.,
+                        })
+                        .fold(0f32, f32::max)
+                };
+                let width = tracks
+                    .iter()
+                    .map(|t| match t {
+                        style::TrackSize::MinFr(min, f) => min.max(fraction * f),
+                        style::TrackSize::Px(v) => *v,
+                        _ => unreachable!(),
+                    })
+                    .sum::<f32>();
+                return edges + width + gap * (tracks.len() - 1) as f32;
             }
             if let Some(width) = tracks
                 .iter()
@@ -385,6 +544,12 @@ pub(crate) fn intrinsic_width_for(
         }
     }
 
+    // Anonymous flex and grid text items inherit their writing mode
+    // from the container and have no computed style of their own.
+    if matches!(boxx.content, BoxContent::Anonymous) && boxx.style.vertical_flow {
+        return vertical_block_size(boxx, styles, measurer) + edges;
+    }
+
     // Vertical writing mode: the physical width is the BLOCK size — the sum of the (unwrapped) line
     // heights — not the inline text width. Mirror the vertical branch of `layout_inline_children` so
     // the flex cross size and the laid-out box agree.
@@ -392,7 +557,14 @@ pub(crate) fn intrinsic_width_for(
         style_of(boxx, styles).map(|cs| cs.writing_mode),
         Some(mode) if mode != style::WritingMode::HorizontalTb
     ) {
-        if boxx.children.iter().all(|child| {
+        // Flex, grid, table and multicol containers arrange their
+        // children independently of ordinary block stacking.
+        if style_of(boxx, styles).is_some_and(|s| {
+            matches!(
+                s.display,
+                style::Display::Block | style::Display::InlineBlock
+            ) && s.column_count.is_none_or(|n| n <= 1)
+        }) && boxx.children.iter().all(|child| {
             is_out_of_flow(child, styles)
                 || (matches!(child.content, BoxContent::Block)
                     && !child_is_inline_level(child, styles))
@@ -458,8 +630,14 @@ pub(crate) fn intrinsic_width_for(
                 BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
             ) && style_of(item, styles).is_some_and(|s| {
                 if column_flow {
-                    crate::grid::placement_to_cell(s.grid_column, cs.grid_template_columns.len()).1
-                        == 1
+                    cs.grid_auto_columns
+                        .iter()
+                        .all(|t| *t == style::TrackSize::Auto)
+                        || crate::grid::placement_to_cell(
+                            s.grid_column,
+                            cs.grid_template_columns.len(),
+                        )
+                        .1 == 1
                 } else {
                     s.grid_column.is_none() && s.grid_row.is_none()
                 }
@@ -475,13 +653,14 @@ pub(crate) fn intrinsic_width_for(
             } else {
                 cs.grid_template_rows.len().max(1)
             };
-            let count = if column_flow {
-                cs.grid_template_columns.len().max(1)
-            } else {
-                cs.grid_template_columns.len()
-            };
+            if column_flow {
+                return edges
+                    + crate::grid::intrinsic_flow_columns(
+                        &items, cs, rows, minimum, styles, measurer,
+                    );
+            }
+            let count = cs.grid_template_columns.len();
             let mut widths = vec![0f32; count];
-            let mut cursor = 0;
             for (i, item) in items.into_iter().enumerate() {
                 let m = item.dimensions.margin;
                 let size = if minimum {
@@ -490,22 +669,7 @@ pub(crate) fn intrinsic_width_for(
                     intrinsic_width(item, styles, measurer)
                 };
                 let size = size.max(crate::grid::item_min_width(item, styles));
-                let col = if column_flow {
-                    let s = style_of(item, styles);
-                    crate::grid::placement_to_cell(
-                        s.and_then(|s| s.grid_column),
-                        cs.grid_template_columns.len(),
-                    )
-                    .0
-                    .unwrap_or_else(|| {
-                        crate::grid::next_auto_column(&mut cursor, s.and_then(|s| s.grid_row), rows)
-                    })
-                } else {
-                    i % count
-                };
-                if col >= widths.len() {
-                    widths.resize(col + 1, 0.);
-                }
+                let col = i % count;
                 widths[col] = widths[col].max(size + m.left + m.right);
             }
             return edges + widths.iter().sum::<f32>() + cs.column_gap * (widths.len() - 1) as f32;
@@ -619,7 +783,7 @@ pub(crate) fn intrinsic_width_for(
             .fold(0., f32::max)
 }
 
-fn intrinsic_line_width(
+pub(crate) fn intrinsic_line_width(
     children: &[LayoutBox],
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -915,6 +1079,84 @@ pub(crate) fn vertical_atomic_metrics(
     if cs.writing_mode == style::WritingMode::HorizontalTb {
         return None;
     }
+    if cs.display == style::Display::Table {
+        return crate::table::vertical_table_metrics(boxx, cs, styles, measurer);
+    }
+    // Forced column breaks put independent line stacks side by side.
+    // A spanner ends the column set and starts its own block-level row.
+    if cs.column_count.is_some_and(|n| n > 1) {
+        let mut first = None;
+        let mut last = 0f32;
+        let mut offset = 0f32;
+        let mut extent = 0f32;
+        let mut previous_break = false;
+        for item in boxx.children.iter().filter(|c| !is_out_of_flow(c, styles)) {
+            let s = style_of(item, styles)?;
+            if !s.column_span_all && extent > 0. && !previous_break && !s.break_before_column {
+                return None;
+            }
+            let (width, start, end) = vertical_atomic_metrics(item, styles, measurer)?;
+            if s.column_span_all {
+                offset += extent;
+                extent = 0.;
+            }
+            first.get_or_insert(offset + start);
+            last = last.max(offset + width - end);
+            if s.column_span_all {
+                offset += width;
+            } else {
+                extent = extent.max(width);
+            }
+            previous_break = s.break_after_column;
+        }
+        let total = offset + extent;
+        return Some((total, first?, total - last));
+    }
+    // An inline replaced element contributes its margin box to the
+    // vertical line. A leading forced break adds a separate line strut.
+    let (leading, image) = match boxx.children.as_slice() {
+        [img] => (false, Some(img)),
+        [br, img] if matches!(br.content, BoxContent::LineBreak) => (true, Some(img)),
+        _ => (false, None),
+    };
+    if let Some(img) = image
+        .filter(|img| matches!(img.content, BoxContent::Image(_)) && !image_is_block(img, styles))
+    {
+        let m = img.dimensions.margin;
+        let width = intrinsic_width(img, styles, measurer) + m.left + m.right;
+        let family = cs.font_family.as_deref();
+        let line = cs
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(cs.font_size, family));
+        let sideways = cs.text_orientation == style::TextOrientation::Sideways;
+        let under = if sideways {
+            (line - cs.font_size) * 0.5 + cs.font_size * 0.2
+        } else {
+            line * 0.5
+        };
+        let distance = if img.style.vertical_align == style::VerticalAlign::Middle {
+            (width - measurer.x_height(cs.font_size, cs.font_weight, family)) * 0.5
+        } else if sideways {
+            under
+        } else {
+            width * 0.5
+        };
+        let extent = width.max(line);
+        let from_left = |x, w| {
+            if cs.writing_mode.block_reversed() {
+                w - x
+            } else {
+                x
+            }
+        };
+        let start = from_left(distance.max(under), extent);
+        let (size, first) = if leading {
+            (line + extent, from_left(under, line))
+        } else {
+            (extent, start)
+        };
+        return Some((size, first, extent - start));
+    }
     let atomic = |child: &LayoutBox| {
         if display_of(child, styles) != style::Display::InlineBlock {
             return None;
@@ -969,14 +1211,44 @@ pub(crate) fn vertical_atomic_metrics(
         // Forced line breaks start new vertical lines. Each line's
         // largest atomic margin box determines its block extent.
         let mut first = None;
+        // The legend occupies the block-start border. Only its excess
+        // shifts the first line, and it never supplies a line baseline.
+        let mut legend_offset = 0f32;
+        let mut content = boxx.children.as_slice();
+        if boxx.is_fieldset {
+            if let Some(legend) = content
+                .iter()
+                .find(|c| c.style.is_legend && !is_out_of_flow(c, styles))
+            {
+                let border = if cs.writing_mode.block_reversed() {
+                    boxx.dimensions.border.right
+                } else {
+                    boxx.dimensions.border.left
+                };
+                let m = legend.dimensions.margin;
+                legend_offset =
+                    (intrinsic_width(legend, styles, measurer) + m.left + m.right - border).max(0.);
+                // A block-level legend causes the remaining inline run to
+                // be wrapped in an anonymous block during tree construction.
+                let mut rest = content
+                    .iter()
+                    .filter(|c| !c.style.is_legend && !is_out_of_flow(c, styles));
+                if let Some(wrapper) = rest
+                    .next()
+                    .filter(|c| matches!(c.content, BoxContent::Anonymous))
+                {
+                    if rest.next().is_some() {
+                        return None;
+                    }
+                    content = &wrapper.children;
+                }
+            }
+        }
         let mut last = 0f32;
         let mut width = 0f32;
-        for line in boxx
-            .children
-            .split(|c| matches!(c.content, BoxContent::LineBreak))
-        {
+        for line in content.split(|c| matches!(c.content, BoxContent::LineBreak)) {
             let mut extent = 0f32;
-            for child in line {
+            for child in line.iter().filter(|c| !c.style.is_legend) {
                 extent = extent.max(atomic(child)?);
             }
             if extent == 0. {
@@ -986,7 +1258,7 @@ pub(crate) fn vertical_atomic_metrics(
             last = extent / 2.;
             width += extent;
         }
-        return Some((width, first?, last));
+        return Some((width + legend_offset, first? + legend_offset, last));
     }
     use style::FlexDirection::*;
     let row = matches!(cs.flex_direction, Row | RowReverse);
@@ -1000,6 +1272,8 @@ pub(crate) fn vertical_atomic_metrics(
     };
     let mut lines = Vec::new();
     let mut used = 0.;
+    let mut shared = None;
+    let main_gap = if row { cs.column_gap } else { cs.row_gap };
     let mut cross = 0f32;
     let mut first = None;
     let mut last = 0.;
@@ -1014,29 +1288,58 @@ pub(crate) fn vertical_atomic_metrics(
             w
         };
         if let Some(start) = first {
-            if limit.is_some_and(|size| used + main > size) {
-                lines.push((used, cross, start, last));
+            if limit.is_some_and(|size| used + main_gap + main > size) {
+                lines.push((used, cross, start, last, shared.take()));
                 used = 0.;
                 cross = 0.;
                 first = None;
+            } else {
+                used += main_gap;
             }
         }
         first.get_or_insert(w);
         last = w;
         used += main;
-        cross = cross.max(w);
+        let margin = item.dimensions.margin;
+        let outer = w + margin.left + margin.right;
+        cross = cross.max(outer);
+        let s = style_of(item, styles)?;
+        let align = if s.align_self == style::AlignSelf::Auto {
+            crate::flex::align_items_to_self(cs.align_items)
+        } else {
+            s.align_self
+        };
+        if row
+            && matches!(
+                align,
+                style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+            )
+            && !s.margin_auto[1]
+            && !s.margin_auto[3]
+        {
+            let start = if cs.writing_mode.block_reversed() {
+                margin.right
+            } else {
+                margin.left
+            };
+            shared = Some(start + w / 2.);
+        }
     }
-    lines.push((used, cross, first?, last));
+    lines.push((used, cross, first?, last, shared));
     if cs.flex_wrap == style::FlexWrap::WrapReverse {
         lines.reverse();
     }
-    let (used, _first_line, start, end) = lines[0];
-    let (last_used, last_line, last_start, last_end) = *lines.last()?;
+    let (used, _first_line, start, end, first_shared) = lines[0];
+    let (last_used, last_line, last_start, last_end, last_shared) = *lines.last()?;
     let a = if reverse { end } else { start };
     let b = if reverse { last_start } else { last_end };
     if row {
-        let width = lines.iter().map(|l| l.1).sum();
-        Some((width, a / 2., last_line - b / 2.))
+        let width = lines.iter().map(|l| l.1).sum::<f32>() + cs.row_gap * (lines.len() - 1) as f32;
+        Some((
+            width,
+            first_shared.unwrap_or(a / 2.),
+            last_line - last_shared.unwrap_or(b / 2.),
+        ))
     } else {
         let width = cs
             .width
@@ -1103,4 +1406,14 @@ fn vertical_block_size(
     let mut lines = vec![0.0f32];
     walk(&boxx.children, styles, &mut lines, measurer);
     lines.iter().filter(|&&h| h > 0.0).sum()
+}
+
+/// Alphabetic baseline of sideways text in an em-sized line box.
+/// Use the same font metrics in inline and grid baseline groups.
+pub(crate) fn sideways_ascent(size: f32, family: Option<&str>, measurer: &dyn TextMeasurer) -> f32 {
+    if let Some((ascent, descent)) = measurer.font_extents(size, family) {
+        ascent + (size - ascent - descent) * 0.5
+    } else {
+        measurer.line_baseline(size, family, Some(size))
+    }
 }

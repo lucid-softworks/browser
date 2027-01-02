@@ -121,7 +121,7 @@ fn promise(ctx: &mut Ctx, result: Js) -> Js {
         Err(e) => invoke(ctx, &p, "reject", &[e]),
     }
 }
-fn bind(ctx: &mut Ctx, f: Value, args: &[Value]) -> Js {
+pub(crate) fn bind(ctx: &mut Ctx, f: Value, args: &[Value]) -> Js {
     let bind = ctx
         .realm_value_for_host(&ctx.global_this(), "window.bind")
         .unwrap();

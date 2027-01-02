@@ -311,6 +311,17 @@ pub(crate) fn layout_flex_with_height(
         } else {
             None
         };
+        // The wrapped block extent of an orthogonal grid item contributes
+        // to both the flex basis and the automatic main-axis minimum.
+        let grid_min = if main_horizontal
+            && matches!(
+                ccs.display,
+                style::Display::Grid | style::Display::InlineGrid
+            ) {
+            crate::grid::orthogonal_grid_minimum(child, &ccs, ctx, styles, measurer)
+        } else {
+            None
+        };
         let content_width = || {
             if let Some((w, _)) = image_size {
                 return w;
@@ -319,8 +330,12 @@ pub(crate) fn layout_flex_with_height(
             match resolved_width(child, styles, content.width) {
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
                 Some(w) => w,
+                None if !main_horizontal && ccs.width_min_content => {
+                    (crate::table::cell_min_content_width(child, styles, measurer) - edges).max(0.)
+                }
                 None => {
-                    let preferred = (intrinsic_width(child, styles, measurer) - edges).max(0.);
+                    let preferred = (intrinsic_width(child, styles, measurer) - edges)
+                        .max(grid_min.unwrap_or(0.));
                     let available = (content.width - cross_edges).max(0.);
                     if !main_horizontal && !ccs.width_max_content && preferred > available {
                         // Non-stretched column items with auto width use fit-content.
@@ -391,6 +406,7 @@ pub(crate) fn layout_flex_with_height(
             )
             && !ccs.margin_auto[1]
             && !ccs.margin_auto[3]
+            && !ccs.width_min_content
             && resolved_width(child, styles, content.width).is_none()
         {
             // A single column stretches auto-width items to the container.
@@ -509,14 +525,20 @@ pub(crate) fn layout_flex_with_height(
             && ccs.width_pct.is_none()
         {
             let minimum = row_minimum(child, styles, measurer);
-            if cs.flex_wrap != style::FlexWrap::NoWrap
-                && base_content == 0.
+            if ((cs.flex_wrap != style::FlexWrap::NoWrap && base_content == 0.)
+                || (child.input_size.is_none()
+                    && !child.children.is_empty()
+                    && child
+                        .children
+                        .iter()
+                        .all(|c| matches!(c.content, BoxContent::Text(_)))
+                    && ccs.writing_mode == style::WritingMode::HorizontalTb))
                 && !ccs.contain_width
                 && !ccs.overflow_scrollport
             {
-                // A zero flex basis does not make ordinary text zero-width
-                // when collecting items into lines. Keep explicit min-width:0
-                // and scrollable items shrinkable.
+                // The longest unbreakable run supplies the automatic
+                // minimum even on a single flex line. An explicit zero
+                // minimum or scrollable overflow still permits shrinking.
                 let edges = p.left + p.right + b.left + b.right;
                 minimum.max(crate::table::cell_min_content_width(child, styles, measurer) - edges)
             } else {
@@ -524,6 +546,11 @@ pub(crate) fn layout_flex_with_height(
             }
         } else {
             0.
+        };
+        let auto_min = if ccs.min_width.is_none() && !ccs.overflow_scrollport {
+            auto_min.max(grid_min.unwrap_or_default())
+        } else {
+            auto_min
         };
         metas.push(Item {
             auto_min,
@@ -788,6 +815,7 @@ pub(crate) fn layout_flex_with_height(
                     || flex_image_size(child, styles, definite_height).is_some()
             } else {
                 resolved_width(child, styles, content.width).is_some()
+                    || style_of(child, styles).is_some_and(|s| s.width_min_content)
             };
             let stretches_to_line = !wrap
                 && cross_container.is_some()
@@ -958,7 +986,18 @@ pub(crate) fn layout_flex_with_height(
         // Cross size of this line = max actual item cross size, but if the container has an
         // explicit cross size and this is a single line, the line fills the container's cross
         // extent (so alignment / stretch are measured against the container box).
-        let content_cross: f32 = line.iter().map(|&mi| actual_cross[mi]).fold(0.0, f32::max);
+        // The item with the deepest baseline need not have the largest
+        // descent. Reserve room for both sides of the shared baseline.
+        let content_cross = line
+            .iter()
+            .map(|&mi| {
+                let shift = match (ref_baseline, item_baseline[mi]) {
+                    (Some(reference), Some(offset)) => reference - offset,
+                    _ => 0.,
+                };
+                actual_cross[mi] + shift
+            })
+            .fold(0.0, f32::max);
         let line_cross: f32 = match cross_container {
             Some(c) if !wrap => c,
             Some(c) if lines.len() == 1 => c.max(content_cross),
@@ -1151,7 +1190,8 @@ pub(crate) fn layout_flex_with_height(
                 || auto_vertical
                 || (!main_horizontal
                     && align == style::AlignSelf::Stretch
-                    && resolved_width(child, styles, content.width).is_some())
+                    && (resolved_width(child, styles, content.width).is_some()
+                        || style_of(child, styles).is_some_and(|s| s.width_min_content)))
             {
                 style::AlignSelf::FlexStart
             } else {
@@ -1325,6 +1365,13 @@ pub(crate) fn layout_flex_with_height(
             };
             if !ctx.measuring_flex {
                 layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
+                if let Some(item) = style_of(child, styles).filter(|s| {
+                    !main_horizontal
+                        && align == style::AlignSelf::Stretch
+                        && s.writing_mode != style::WritingMode::HorizontalTb
+                }) {
+                    restore_vertical_width(child, cw, item.writing_mode, styles);
+                }
                 // Offsets move the finished item without changing the flex
                 // line's main advances or the alignment of its siblings.
                 apply_relative_offset(child, content, &ctx, styles, definite_height.is_some());
@@ -1429,6 +1476,11 @@ pub(crate) fn flex_item_baseline(
             let border = b.dimensions.border_box();
             return border.y + border.height;
         }
+        if b.grid_geometry.is_some() && bcs.is_some_and(|s| s.display == style::Display::Grid) {
+            if let Some(y) = grid_baseline(b, last, styles, line_baseline) {
+                return y;
+            }
+        }
         let dir = bcs.map(|cs| cs.flex_direction);
         let is_flex = matches!(
             bcs.map(|cs| cs.display),
@@ -1438,7 +1490,26 @@ pub(crate) fn flex_item_baseline(
             dir,
             Some(style::FlexDirection::RowReverse | style::FlexDirection::ColumnReverse)
         );
-        let kids: Vec<&LayoutBox> = b.children.iter().filter(|c| !skip(c)).collect();
+        // A childless in-flow block has no line to export. Continue
+        // through the sibling blocks before synthesizing a baseline
+        // from the container. Atomic inlines still supply their edge.
+        let block_flow = bcs.is_some_and(|s| {
+            matches!(
+                s.display,
+                style::Display::Block | style::Display::InlineBlock
+            )
+        });
+        let kids: Vec<&LayoutBox> = b
+            .children
+            .iter()
+            .filter(|c| {
+                !skip(c)
+                    && !(block_flow
+                        && c.children.is_empty()
+                        && matches!(c.content, BoxContent::Block)
+                        && display_of(c, styles) == style::Display::Block)
+            })
+            .collect();
         let next: Option<&LayoutBox> = if is_flex && !kids.is_empty() {
             // The first (last) baseline comes from the item in the cross-start (cross-end) flex line,
             // main-start (main-end) within it. Items are in main order per line in source order, so we
@@ -1482,26 +1553,31 @@ pub(crate) fn flex_item_baseline(
             // order, so flip there, exactly as the single-line baseline did.
             // A row flex container exports the shared baseline of the
             // participating items on the selected line when one exists.
-            let participant = line.iter().copied().find(|child| {
-                is_row
-                    && style_of(child, styles).is_some_and(|s| {
-                        let align = if s.align_self == style::AlignSelf::Auto {
-                            bcs.map_or(style::AlignSelf::Auto, |parent| {
-                                align_items_to_self(parent.align_items)
-                            })
-                        } else {
-                            s.align_self
-                        };
-                        !s.margin_auto[0]
-                            && !s.margin_auto[2]
-                            && align
-                                == if last {
-                                    style::AlignSelf::LastBaseline
-                                } else {
-                                    style::AlignSelf::Baseline
-                                }
-                    })
-            });
+            let participant = |want_last| {
+                line.iter().copied().find(|child| {
+                    is_row
+                        && style_of(child, styles).is_some_and(|s| {
+                            let align = if s.align_self == style::AlignSelf::Auto {
+                                bcs.map_or(style::AlignSelf::Auto, |parent| {
+                                    align_items_to_self(parent.align_items)
+                                })
+                            } else {
+                                s.align_self
+                            };
+                            !s.margin_auto[0]
+                                && !s.margin_auto[2]
+                                && align
+                                    == if want_last {
+                                        style::AlignSelf::LastBaseline
+                                    } else {
+                                        style::AlignSelf::Baseline
+                                    }
+                        })
+                })
+            };
+            // If only the opposite sharing group participates, its
+            // aligned item still supplies the line's baseline.
+            let participant = participant(last).or_else(|| participant(!last));
             if participant.is_some() {
                 participant
             } else if last ^ main_rev {
@@ -1825,6 +1901,31 @@ pub(crate) fn measured_line_baseline(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> Option<f32> {
+    // A first baseline exported through a wrapper follows grid or flex order.
+    // Sorting its text by physical top would depend on item padding.
+    if n == 1
+        && matches!(
+            display_of(item, styles),
+            style::Display::InlineBlock | style::Display::TableCell
+        )
+    {
+        if let [child] = item.children.as_slice() {
+            if child.grid_geometry.is_some() {
+                if let Some(y) = grid_baseline(child, false, styles, line_baseline) {
+                    return Some(y);
+                }
+            } else if matches!(
+                display_of(child, styles),
+                style::Display::Flex | style::Display::InlineFlex
+            ) && !is_out_of_flow(child, styles)
+            {
+                return Some(
+                    child.dimensions.margin_box().y
+                        + flex_item_baseline(child, false, false, styles, line_baseline),
+                );
+            }
+        }
+    }
     // Collect each leaf as `(top, baseline)`. A `-webkit-box` line-clamp box stacks its lines as flex
     // items / block children (distinct `y`), while a plain block stacks them as inline lines — both
     // give one leaf-group per visual line when grouped by top edge, so we don't rely on line breaks.
@@ -2250,4 +2351,26 @@ pub(crate) fn layout_item_contents_with_height(
     let laid_out = laid_out + gutter.top + gutter.bottom;
     // Wrapped text scrolls inside the editor rather than enlarging the flex line.
     boxx.editor_height(measurer).unwrap_or(laid_out)
+}
+
+/// Preserve the assigned physical width after vertical inline layout
+/// measures the intrinsic block size of a flex or grid item.
+pub(crate) fn restore_vertical_width(
+    child: &mut LayoutBox,
+    cw: f32,
+    writing_mode: style::WritingMode,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    // Vertical-rl lines start against the right content edge.
+    // The inline formatter measured them against its intrinsic
+    // block size, so restore that origin along with the width.
+    let delta = cw - child.dimensions.content.width;
+    if delta != 0. && writing_mode.block_reversed() {
+        for fragment in &mut child.children {
+            if !is_out_of_flow(fragment, styles) {
+                translate_layout_subtree(fragment, delta, 0.);
+            }
+        }
+    }
+    child.dimensions.content.width = cw;
 }

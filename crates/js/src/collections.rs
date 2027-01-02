@@ -4,7 +4,10 @@ use super::*;
 use indexmap::IndexMap;
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
+const FORM_CONTROLS: &str = "HTMLFormControlsCollection";
+const RADIO_NODES: &str = "RadioNodeList";
 pub(super) mod all;
+mod controls;
 mod deferred;
 pub(super) mod files;
 pub(super) mod queries;
@@ -198,6 +201,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             item(ctx, &list, i)
         }
         (Some(id), None) => all::named(ctx, id, key),
+        (None, None) if controls::is(ctx, &bag, FORM_CONTROLS)? => controls::named(ctx, &bag, key),
         _ => item(ctx, &list, i),
     };
     match op {
@@ -251,6 +255,11 @@ fn method(
         }
     }
     let arg = args.first().unwrap_or(&Undefined);
+    if class == FORM_CONTROLS {
+        controls::check(ctx, &bag, class)?;
+        let key = ctx.coerce_string(arg)?;
+        return controls::named(ctx, &bag, &key);
+    }
     if op == "namedItem" {
         let key = ctx.coerce_string(arg)?;
         if key.is_empty() {
@@ -284,6 +293,9 @@ fn make(ctx: &mut Ctx, class: &str, html: bool, args: &[Value]) -> Js {
     let resolver = args.first().cloned().unwrap_or(Undefined);
     let bag = ctx.new_object_with_proto(&Null);
     ctx.member_set(&bag, "html", Bool(html))?;
+    if matches!(class, FORM_CONTROLS | RADIO_NODES) {
+        ctx.member_set(&bag, "class", Value::str(class))?;
+    }
     if html || args.get(1).is_some_and(|v| v.boolean_value(ctx)) {
         ctx.member_set(&bag, "resolver", resolver)?;
     } else {
@@ -406,14 +418,22 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let sym = ctx.member_get(&g, "Symbol")?;
     let iterator = ctx.member_get(&sym, "iterator")?;
     let realm = HandleRealm::current(ctx);
-    for (class, html, factory) in [
-        ("NodeList", false, "__makeNodeList"),
-        ("StyleSheetList", false, ""),
-        ("FileList", false, ""),
-        ("HTMLCollection", true, "__makeHTMLCollection"),
-        ("HTMLAllCollection", true, ""),
+    for (class, parent, html, factory) in [
+        ("NodeList", None, false, "__makeNodeList"),
+        ("StyleSheetList", None, false, ""),
+        ("FileList", None, false, ""),
+        ("HTMLCollection", None, true, "__makeHTMLCollection"),
+        ("HTMLAllCollection", None, true, ""),
+        (
+            FORM_CONTROLS,
+            Some("HTMLCollection"),
+            true,
+            "__makeFormControls",
+        ),
+        (RADIO_NODES, Some("NodeList"), false, ""),
     ] {
-        let ctor = api.define(ctx, class, None, true)?;
+        let base = parent.map(|name| ctx.member_get(&g, name)).transpose()?;
+        let ctor = api.define(ctx, class, base.as_ref(), true)?;
         let p = ctx.member_get(&ctor, "prototype")?;
         ctx.set_realm_value_for_host(&g, class, p.clone());
         let f = ctx.new_native_fn(
@@ -436,6 +456,10 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             if matches!(class, "StyleSheetList" | "FileList") && op == "forEach" {
                 continue;
             }
+            // Derived interfaces inherit everything except a narrower namedItem.
+            if parent.is_some() && op != "namedItem" {
+                continue;
+            }
             let f = ctx.new_native_fn(
                 op,
                 n,
@@ -453,6 +477,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 wrappers::hidden(ctx, &p, n, f)?;
             }
         }
+        if parent.is_some() {
+            continue;
+        }
         let values = ctx.member_get(&a, "values")?;
         let desc = ctx.new_object_with_proto(&Null);
         ctx.member_set(&desc, "value", values)?;
@@ -464,6 +491,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             &[p, iterator.clone(), desc],
         )?;
     }
+    controls::install(ctx);
     deferred::install(ctx)?;
     queries::install(ctx)
 }

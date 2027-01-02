@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn author_button_borders_replace_the_native_bezel() {
+        for (declarations, expected) in [
+            ("color:blue", 3.),
+            ("border:2px solid", 0.),
+            ("background:transparent", 0.),
+            ("border:2px solid;border-radius:8px", 8.),
+        ] {
+            let doc = html::parse(&format!(r#"<button style="{declarations}">ok</button>"#));
+            let map = cascade(&doc, &[]);
+            let button = elem(&doc, |e| e.tag == "button");
+            assert_eq!(map[&button].border_radius, expected, "{declarations}");
+        }
+    }
+
+    #[test]
+    fn logical_margin_pairs_follow_vertical_writing_mode_and_direction() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-rl;direction:rtl;margin-block:3px 5px;margin-inline:7px auto"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let div = elem(&doc, |e| e.tag == "div");
+        let style = &map[&div];
+        assert_eq!((style.margin.right, style.margin.left), (3., 5.));
+        assert_eq!(style.margin.bottom, 7.);
+        assert_eq!(style.margin_auto, [true, false, false, false]);
+    }
+
+    #[test]
     fn logical_margin_padding_longhands_map_to_physical_sides() {
         // margin-block-start/-end and margin-inline-start/-end (and the padding equivalents) map to
         // physical top/bottom/left/right under the engine's LTR horizontal-tb assumption. A negative
@@ -425,6 +453,21 @@ mod tests {
         assert_eq!(s.margin.right, 9.0);
         assert_eq!(s.padding.top, 11.0);
         assert_eq!(s.padding.right, 13.0);
+    }
+
+    #[test]
+    fn prefixed_text_orientation_inherits_and_cascades_with_unprefixed_values() {
+        let doc = html::parse(
+            r#"<div style="-webkit-text-orientation:sideways">
+           <span></span>
+           <b style="-webkit-text-orientation:upright;text-orientation:mixed"></b>
+        </div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let span = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(span.get_property("text-orientation"), "sideways");
+        let b = &map[&elem(&doc, |e| e.tag == "b")];
+        assert_eq!(b.get_property("-webkit-text-orientation"), "mixed");
     }
 
     #[test]
@@ -4573,6 +4616,20 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_pseudo_sizes_each_axis_unless_standard_width_overrides() {
+        let sheet = css::parse("div,section {overflow:auto} ::-webkit-scrollbar {width:14px;height:16px} div::-webkit-scrollbar {width:18px} section {scrollbar-width:thin}");
+        let doc = html::parse("<div></div><section></section>");
+        let styles = cascade(&doc, &[sheet]);
+        let div = &styles[&elem(&doc, |e| e.tag == "div")];
+        let section = &styles[&elem(&doc, |e| e.tag == "section")];
+        let edges = div.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (18., 16.));
+        let edges = section.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (6., 6.));
+        assert_eq!(div.scrollbar_gutters(false, [false; 2]).bottom, 0.);
+    }
+
+    #[test]
     fn grid_lanes_properties_compute_without_implicit_inheritance() {
         let sheet = css::parse("div { grid-lanes-direction:row track-reverse fill-reverse; grid-lanes-pack:dense; fit-tolerance:2em; font-size:15px }");
         let doc = html::parse("<div><span></span></div>");
@@ -4727,6 +4784,62 @@ mod tests {
             }
         );
         assert_eq!(cs.specified_border_widths.left, 4.);
+    }
+
+    #[test]
+    fn computed_border_shorthands_serialize_their_longhands() {
+        let cs = cs_of(
+            "<p></p>",
+            "p {border-top: 1px solid red; border-right: 2px dashed rgba(0, 0, 255, 0.5);
+                border-bottom: 3px double lime; border-left: 4px none blue}",
+            |e| e.tag == "p",
+        );
+        for (name, value) in [
+            ("border-top", "1px solid rgb(255, 0, 0)"),
+            ("border-right", "2px dashed rgba(0, 0, 255, 0.5)"),
+            ("border-bottom", "3px double rgb(0, 255, 0)"),
+            ("border-left", "0px none rgb(0, 0, 255)"),
+            ("border-block-end", "3px double rgb(0, 255, 0)"),
+            ("border-inline-start", "0px none rgb(0, 0, 255)"),
+            ("border-width", "1px 2px 3px 0px"),
+            ("border-style", "solid dashed double none"),
+            (
+                "border-color",
+                "rgb(255, 0, 0) rgba(0, 0, 255, 0.5) rgb(0, 255, 0) rgb(0, 0, 255)",
+            ),
+            // One value cannot represent sides that differ.
+            ("border", ""),
+        ] {
+            assert_eq!(cs.get_property(name), value, "{name}");
+        }
+
+        let cs = cs_of("<p></p>", "p {border: 2px solid black}", |e| e.tag == "p");
+        for (name, value) in [
+            ("border", "2px solid rgb(0, 0, 0)"),
+            ("border-width", "2px"),
+            ("border-style", "solid"),
+            ("border-color", "rgb(0, 0, 0)"),
+        ] {
+            assert_eq!(cs.get_property(name), value, "{name}");
+        }
+
+        let cs = cs_of("<p></p>", "", |e| e.tag == "p");
+        assert_eq!(cs.get_property("border"), "0px none rgb(0, 0, 0)");
+    }
+
+    #[test]
+    fn computed_four_sided_shorthands_omit_only_implied_sides() {
+        for (margin, serialized) in [
+            ("1px 1px 1px 1px", "1px"),
+            ("1px 2px 1px 2px", "1px 2px"),
+            ("1px 2px 3px 2px", "1px 2px 3px"),
+            ("1px 1px 1px 2px", "1px 1px 1px 2px"),
+        ] {
+            let cs = cs_of("<p></p>", &format!("p {{margin: {margin}}}"), |e| {
+                e.tag == "p"
+            });
+            assert_eq!(cs.get_property("margin"), serialized);
+        }
     }
 
     #[test]

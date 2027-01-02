@@ -6,6 +6,7 @@ pub(super) enum Key {
     Number(f64),
     Date(f64),
     String(Vec<u16>),
+    Binary(Vec<u8>),
     Array(Vec<Key>),
 }
 
@@ -17,6 +18,22 @@ impl Db<'_> {
         match v {
             Num(n) if !n.is_nan() => Ok(Key::Number(*n)),
             Value::Str(s) => Ok(Key::String(s.encode_utf16().collect())),
+            _ if self.0.is_array_buffer(v) || crate::encoding::is_view(self.0, v)? => {
+                // A view can be backed by shared storage even when it is not
+                // itself a SharedArrayBuffer. Use the captured brand getters.
+                let buffer = if self.0.is_array_buffer(v) {
+                    v.clone()
+                } else {
+                    self.call("buffers.typed.buffer", v, &[])
+                        .or_else(|_| self.call("buffers.buffer", v, &[]))?
+                };
+                if self.0.shared_buffer_handle(&buffer).is_some() {
+                    return Err(self.err("DataError"));
+                }
+                crate::encoding::bytes(self.0, v)
+                    .map(Key::Binary)
+                    .map_err(|_| self.err("DataError"))
+            }
             _ if self.0.is_array_value(v)? => {
                 let Some(addr) = self.0.object_addr(v) else {
                     return Err(self.err("DataError"));
@@ -43,35 +60,86 @@ impl Db<'_> {
             _ => Err(self.err("DataError")),
         }
     }
-    pub(super) fn range(&mut self, op: &str, args: &[Value]) -> Js {
-        let mut lower = arg(args, 0);
-        let mut upper = lower.clone();
-        let (lo, hi) = match op {
-            "bound" => {
-                upper = arg(args, 1);
-                (
-                    arg(args, 2).boolean_value(self.0),
-                    arg(args, 3).boolean_value(self.0),
-                )
+    // Convert a key back to its JS representation. Binary keys always
+    // produce a fresh ArrayBuffer, including inside compound keys.
+    pub(super) fn key_value(&mut self, key: &Key) -> Js {
+        match key {
+            Key::Number(n) => Ok(Num(*n)),
+            Key::Date(t) => self.0.construct_value(self.root("idb.date"), &[Num(*t)]),
+            Key::String(s) => Ok(Value::str(String::from_utf16_lossy(s))),
+            Key::Binary(bytes) => {
+                let view = self
+                    .0
+                    .construct_value(self.root("buffers.u8"), &[Num(bytes.len() as f64)])?;
+                self.0.typed_array_set_bytes(&view, bytes);
+                self.call("buffers.typed.buffer", &view, &[])
             }
-            "upperBound" => {
-                lower = Undefined;
-                (false, arg(args, 1).boolean_value(self.0))
-            }
-            "lowerBound" => {
-                upper = Undefined;
-                (arg(args, 1).boolean_value(self.0), false)
-            }
-            _ => (false, false),
-        };
-        let first = self.key(&arg(args, 0))?;
-        if op == "bound" {
-            let last = self.key(&upper)?;
-            if first > last || (first == last && (lo || hi)) {
-                return Err(self.err("DataError"));
+            Key::Array(parts) => {
+                let values = parts
+                    .iter()
+                    .map(|part| self.key_value(part))
+                    .collect::<Js<Vec<_>>>()?;
+                Ok(self.0.make_array(values))
             }
         }
+    }
+
+    pub(super) fn snapshot_key(&mut self, value: &Value) -> Js {
+        let key = self.key(value)?;
+        self.key_value(&key)
+    }
+
+    pub(super) fn is_range(&self, value: &Value) -> bool {
+        self.0.object_addr(&self.0.prototype_of(value))
+            == self.0.object_addr(&self.root("IDBKeyRange"))
+    }
+
+    pub(super) fn range(&mut self, op: &str, args: &[Value]) -> Js {
+        let first = self.key(&arg(args, 0))?;
+        let (lower, upper, lo, hi) = match op {
+            "bound" => {
+                let last = self.key(&arg(args, 1))?;
+                let lo = arg(args, 2).boolean_value(self.0);
+                let hi = arg(args, 3).boolean_value(self.0);
+                if first > last || (first == last && (lo || hi)) {
+                    return Err(self.err("DataError"));
+                }
+                (self.key_value(&first)?, self.key_value(&last)?, lo, hi)
+            }
+            "upperBound" => (
+                Undefined,
+                self.key_value(&first)?,
+                false,
+                arg(args, 1).boolean_value(self.0),
+            ),
+            "lowerBound" => (
+                self.key_value(&first)?,
+                Undefined,
+                arg(args, 1).boolean_value(self.0),
+                false,
+            ),
+            _ => (
+                self.key_value(&first)?,
+                self.key_value(&first)?,
+                false,
+                false,
+            ),
+        };
         let range = self.instance("IDBKeyRange");
+        // Exposed bounds are mutable. Keep the comparison keys private.
+        let state = self.object();
+        self.fields(
+            &state,
+            &[
+                ("lower", lower.clone()),
+                ("upper", upper.clone()),
+                ("lowerOpen", Bool(lo)),
+                ("upperOpen", Bool(hi)),
+            ],
+        )?;
+        self.attach(&range, &state)?;
+        let lower = self.copy(&lower)?;
+        let upper = self.copy(&upper)?;
         self.fields(
             &range,
             &[
@@ -87,18 +155,17 @@ impl Db<'_> {
         if absent(query) {
             return Ok(true);
         }
-        if self.0.object_addr(&self.0.prototype_of(query))
-            != self.0.object_addr(&self.root("IDBKeyRange"))
-        {
+        if !self.is_range(query) {
             return Ok(*key == self.key(query)?);
         }
+        let state = self.slot(query)?;
         for (side, open, lower) in [("lower", "lowerOpen", true), ("upper", "upperOpen", false)] {
-            let bound = self.get(query, side)?;
+            let bound = self.get(&state, side)?;
             if !matches!(bound, Undefined) {
                 let k = self.key(&bound)?;
                 if (lower && *key < k)
                     || (!lower && *key > k)
-                    || (*key == k && self.flag(query, open)?)
+                    || (*key == k && self.flag(&state, open)?)
                 {
                     return Ok(false);
                 }

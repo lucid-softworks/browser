@@ -573,11 +573,26 @@ fn layout_block_beside_floats(
     let orthogonal_horizontal = ctx.parent_flow.0 != style::WritingMode::HorizontalTb
         && boxx.node != ctx.document_element
         && style_of(boxx, styles).is_some_and(|s| {
-            s.writing_mode == style::WritingMode::HorizontalTb && s.display == style::Display::Block
+            // An orthogonal grid also shrink-wraps its inline axis.
+            // Auto-repeat first needs the containing block's constraint
+            // to resolve the number of tracks.
+            s.writing_mode == style::WritingMode::HorizontalTb
+                && (s.display == style::Display::Block
+                    || s.display == style::Display::Grid
+                        && !s.grid_patterns[0]
+                            .as_ref()
+                            .is_some_and(|p| p.repeat.is_some()))
         });
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
+        // A block-level select keeps the intrinsic inline size of its
+        // control. Size containment can supply a replacement size.
+        None if boxx.select_width.is_some() && !boxx.style.vertical_flow => style_of(boxx, styles)
+            .filter(|s| s.contain_width)
+            .and_then(|s| s.contain_intrinsic_width)
+            .or(boxx.select_width)
+            .unwrap_or_default(),
         None if orthogonal_horizontal
             || style_of(boxx, styles).is_some_and(|s| s.width_fit_content) =>
         {
@@ -657,7 +672,9 @@ fn layout_block_beside_floats(
         )
     });
     let tentative_width = if let Some(cs) = shrink {
-        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h.max(repeat_min_h));
+        // A preferred ratio transfers the minimum itself before
+        // auto-repeat rounds the number of tracks to an integer.
+        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h);
         tentative_width
             .max(crate::grid::intrinsic_repeat_extent(
                 cs,
@@ -673,6 +690,15 @@ fn layout_block_beside_floats(
         tentative_width
     };
     let content_width = clamp_width(boxx, tentative_width, basis.width, styles);
+    let content_width = if grid.is_some_and(|s| {
+        s.extra_properties
+            .get("min-width")
+            .is_some_and(|v| v == "max-content")
+    }) {
+        content_width.max(intrinsic_width(boxx, styles, measurer) - pb_h)
+    } else {
+        content_width
+    };
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
     // recursive frame stays small). Re-read the (possibly centered) margin for positioning.
@@ -697,6 +723,7 @@ fn layout_block_beside_floats(
     // strip them. Set on the content rect now — BEFORE laying out children — so a percentage-height
     // child resolves against this box's definite height (threaded as the child's `containing.height`).
     let pb_v = padding.top + padding.bottom + border.top + border.bottom;
+    let mut ratio_minimum = false;
     let definite_content_h = explicit_h
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| boxx.select_width.filter(|_| boxx.style.vertical_flow))
@@ -707,7 +734,10 @@ fn layout_block_beside_floats(
             (ctx.parent_flow.0 != style::WritingMode::HorizontalTb
                 && (cs.writing_mode != style::WritingMode::HorizontalTb
                     || boxx.node == ctx.document_element)
-                && cs.display == style::Display::Block
+                && matches!(
+                    cs.display,
+                    style::Display::Block | style::Display::Flex | style::Display::Grid
+                )
                 && cs.float == style::Float::None
                 && !cs.height_max_content
                 && containing.height > 0.)
@@ -718,7 +748,38 @@ fn layout_block_beside_floats(
             if shrink.is_none() {
                 explicit_w?;
             }
-            ratio_content_height(cs, content_width, pb_h, pb_v)
+            let preferred = ratio_content_height(cs, content_width, pb_h, pb_v)?;
+            // In the ratio-dependent axis a non-scrolling grid has an
+            // automatic content minimum. Fixed tracks and their gutters
+            // provide a lower bound even before measuring the items.
+            if grid.is_some()
+                && cs.min_height.is_none()
+                && !cs.contain_height
+                && !boxx.style.clips_overflow
+            {
+                let (tracks, gap) = if cs.writing_mode == style::WritingMode::HorizontalTb {
+                    (&cs.grid_template_rows, cs.row_gap)
+                } else {
+                    (&cs.grid_template_columns, cs.column_gap)
+                };
+                ratio_minimum = tracks.is_empty() || tracks.contains(&style::TrackSize::Auto);
+                let floor = tracks
+                    .iter()
+                    .map(|track| match *track {
+                        style::TrackSize::Px(v)
+                        | style::TrackSize::FixedRange(v, _)
+                        | style::TrackSize::MinFr(v, _)
+                        | style::TrackSize::MinAuto(v)
+                        | style::TrackSize::MinIntrinsic(v)
+                        | style::TrackSize::MaxIntrinsic(v) => v,
+                        _ => 0.,
+                    })
+                    .sum::<f32>()
+                    + gap * tracks.len().saturating_sub(1) as f32;
+                Some(preferred.max(floor))
+            } else {
+                Some(preferred)
+            }
         })
         // Descendants resolve percentage heights against the constrained
         // definite content height, not the pre-clamp declaration.
@@ -900,6 +961,10 @@ fn layout_block_beside_floats(
                         assigned_height: available,
                         containing_height: containing.height,
                         repeat_height: repeat_min_h,
+                        ratio_minimum,
+                        fit_available: grid
+                            .filter(|s| s.width_fit_content)
+                            .map(|_| (basis.width - margin.left - margin.right - pb_h).max(0.)),
                         ..Default::default()
                     },
                 )
@@ -957,6 +1022,7 @@ fn layout_block_beside_floats(
                         styles,
                         measurer,
                         definite_content_h.is_none(),
+                        explicit_w.is_some(),
                     )
                 } else if any_block {
                     layout_block_children_with_floats(
@@ -966,6 +1032,7 @@ fn layout_block_beside_floats(
                         measurer,
                         floats,
                         definite_content_h.is_none(),
+                        explicit_w.is_some(),
                     )
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
@@ -989,7 +1056,14 @@ fn layout_block_beside_floats(
     if gutter != style::Edges::default() {
         boxx.dimensions.content.x = x;
         boxx.dimensions.content.y = y;
-        boxx.dimensions.content.width = content_width;
+        // Vertical grids can determine their auto block size only
+        // after sizing rows. Preserve that result when restoring the
+        // outer dimensions of the scroll container.
+        if explicit_w.is_none() && boxx.style.vertical_flow && boxx.grid_geometry.is_some() {
+            boxx.dimensions.content.width += gutter.left + gutter.right;
+        } else {
+            boxx.dimensions.content.width = content_width;
+        }
         boxx.dimensions.content.height = definite_content_h.unwrap_or(0.);
     }
     let content_height = content_height + gutter.top + gutter.bottom;
@@ -1008,7 +1082,11 @@ fn layout_block_beside_floats(
 
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
-    let used_height = definite_content_h.or_else(|| boxx.editor_height(measurer));
+    let used_height = if ratio_minimum {
+        Some(content_height)
+    } else {
+        definite_content_h.or_else(|| boxx.editor_height(measurer))
+    };
     let final_height = used_height.unwrap_or_else(|| {
         if boxx.style.quirks_body
             && !is_out_of_flow(boxx, styles)
@@ -1233,6 +1311,7 @@ fn vertical_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     outer: Option<&mut FloatCtx>,
+    assigned_width: bool,
 ) -> Option<f32> {
     let (mode, direction) = ctx.parent_flow;
     if mode == style::WritingMode::HorizontalTb
@@ -1255,8 +1334,10 @@ fn vertical_block_children(
     let mut pending = CollapsingMargin::default();
     let mut cursor = 0.;
     let mut height = 0f32;
-    let auto_width =
-        style_of(parent, styles).is_some_and(|s| s.width.is_none() && s.width_pct.is_none());
+    // Grid and flex sizing can supply a definite physical width even
+    // when the item's computed width is auto.
+    let auto_width = !assigned_width
+        && style_of(parent, styles).is_some_and(|s| s.width.is_none() && s.width_pct.is_none());
     // FloatCtx works in inline/block coordinates. In vertical flow its
     // band is measured down the page, and its clearance advances across it.
     let extent = if content.height > 0. {
@@ -1553,7 +1634,7 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false)
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false, true)
 }
 
 fn continuation_after_float(
@@ -1598,9 +1679,18 @@ fn layout_height_clamp(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     auto_height: bool,
+    assigned_width: bool,
 ) -> f32 {
     let original = boxx.children.clone();
-    let height = layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    let height = layout_block_children_with_floats(
+        boxx,
+        ctx,
+        styles,
+        measurer,
+        None,
+        auto_height,
+        assigned_width,
+    );
     let last = boxx.children.iter().rev().find(|child| {
         !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
     });
@@ -1621,7 +1711,15 @@ fn layout_height_clamp(
         boxx.children = original;
         boxx.clamp_lines = 0;
         boxx.was_clamped = false;
-        return layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+        return layout_block_children_with_floats(
+            boxx,
+            ctx,
+            styles,
+            measurer,
+            None,
+            auto_height,
+            assigned_width,
+        );
     }
     height
 }
@@ -1633,6 +1731,7 @@ fn layout_block_children_with_floats(
     measurer: &dyn TextMeasurer,
     mut outer: Option<&mut FloatCtx>,
     auto_height: bool,
+    assigned_width: bool,
 ) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
@@ -1640,9 +1739,15 @@ fn layout_block_children_with_floats(
     if boxx.node.is_none() && matches!(boxx.content, BoxContent::Block) {
         content.height = ctx.viewport.height;
     }
-    if let Some(height) =
-        vertical_block_children(boxx, content, ctx, styles, measurer, outer.as_deref_mut())
-    {
+    if let Some(height) = vertical_block_children(
+        boxx,
+        content,
+        ctx,
+        styles,
+        measurer,
+        outer.as_deref_mut(),
+        assigned_width,
+    ) {
         return height;
     }
     let definite_cb_height = content.height > 0. || explicit_height(boxx, styles).is_some();
@@ -1898,9 +2003,10 @@ fn layout_block_children_with_floats(
                     width: containing.width,
                     definite_height: definite_cb_height,
                     fit_button: child.style.is_button && (block || flex_or_grid),
-                    vertical_block: block
+                    vertical_block: (block || flex_or_grid)
                         && style_of(child, styles).is_some_and(|s| {
-                            s.writing_mode != style::WritingMode::HorizontalTb
+                            (block || s.contain_width)
+                                && s.writing_mode != style::WritingMode::HorizontalTb
                                 && !s.width_min_content
                                 && !s.width_max_content
                                 && !s.width_fit_content
@@ -2361,6 +2467,43 @@ fn balance_column_set(
     top + height
 }
 
+/// Smallest block extent that accommodates a sequence of indivisible
+/// boxes, discarding positive trailing margins at each column break.
+fn balanced_extent(
+    items: &[LayoutBox],
+    n: usize,
+    total: f32,
+    extent: impl Fn(&LayoutBox) -> (f32, f32),
+) -> f32 {
+    let mut low = 0_f32;
+    let mut high = total;
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5;
+        let mut used = 1;
+        let mut y = 0.;
+        for item in items.iter() {
+            let (h, trailing) = extent(item);
+            // A trailing margin at a column break is discarded.
+            let required = h - trailing.max(0.);
+            if required > mid {
+                used = n.saturating_add(1);
+                break;
+            }
+            if y + required > mid {
+                used += 1;
+                y = 0.;
+            }
+            y += h;
+        }
+        if used <= n {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
 /// Place in-flow blocks in columns. Definite-height columns fragment
 /// grids, wrapped flex rows and nested multicolumn containers.
 pub(crate) fn layout_multicol(
@@ -2370,15 +2513,84 @@ pub(crate) fn layout_multicol(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let content = boxx.dimensions.content;
-    let cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    let mut cs = style_of(boxx, styles).cloned().unwrap_or_default();
+    // Multicol resolves a normal column gap to one em at used-value
+    // time, including when the keyword was inherited from a grid.
+    if cs.column_gap_normal {
+        cs.column_gap = cs.font_size;
+    }
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let inline_size = if vertical {
+        content.height
+    } else {
+        content.width
+    };
     let n = if let Some(width) = cs.column_width {
-        let fit =
-            ((content.width + cs.column_gap) / (width.max(1.) + cs.column_gap)).floor() as u32;
+        let fit = ((inline_size + cs.column_gap) / (width.max(1.) + cs.column_gap)).floor() as u32;
         fit.max(1).min(cs.column_count.unwrap_or(u32::MAX))
     } else {
         cs.column_count.unwrap_or(1)
     }
     .max(1) as usize;
+    // Vertical columns divide the physical height. Balance a sequence
+    // of indivisible blocks in block progression order.
+    if vertical
+        && content.height > 0.
+        && n > 1
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && !boxx.children.is_empty()
+        && boxx.children.iter().all(|child| {
+            !is_out_of_flow(child, styles)
+                && float_of(child, styles) == style::Float::None
+                && style_of(child, styles).is_some_and(|s| {
+                    s.width.is_some()
+                        && !s.column_span_all
+                        && !s.break_before_column
+                        && !s.break_after_column
+                })
+        })
+    {
+        let column = ((inline_size + cs.column_gap) / n as f32 - cs.column_gap).max(0.);
+        let area = Rect {
+            height: column,
+            ..content
+        };
+        if vertical_block_children(boxx, area, ctx, styles, measurer, None, false).is_some() {
+            let rl = cs.writing_mode.block_reversed();
+            let rtl = cs.writing_mode.inline_reversed(cs.direction);
+            let extent = |item: &LayoutBox| {
+                let d = &item.dimensions;
+                (
+                    d.margin_box().width,
+                    if rl { d.margin.left } else { d.margin.right },
+                )
+            };
+            let total = boxx.children.iter().map(|b| extent(b).0).sum();
+            let used = balanced_extent(&boxx.children, n, total, extent);
+            let mut index = 0;
+            let mut offset = 0.;
+            for child in &mut boxx.children {
+                let rect = child.dimensions.margin_box();
+                let (width, trailing) = extent(child);
+                if offset + width - trailing.max(0.) > used && index + 1 < n {
+                    index += 1;
+                    offset = 0.;
+                }
+                let x = if rl { used - offset - width } else { offset };
+                let advance = index as f32 * (column + cs.column_gap);
+                let y = if rtl {
+                    content.height - advance - rect.height
+                } else {
+                    advance
+                };
+                translate_layout_subtree(child, content.x + x - rect.x, content.y + y - rect.y);
+                offset += width;
+            }
+            boxx.dimensions.content.width = used;
+            return content.height;
+        }
+    }
     // One auto-height column has no fragmentation boundary. Its floats
     // share the usual exclusion bands instead of each consuming a full row.
     if n == 1
@@ -2531,32 +2743,12 @@ pub(crate) fn layout_multicol(
                 .iter()
                 .all(|b| !is_out_of_flow(b, styles) && b.dimensions.margin_box().height >= 0.)
         {
-            let mut low = 0_f32;
-            let mut high = bottom - top;
-            for _ in 0..24 {
-                let mid = (low + high) * 0.5;
-                let mut used = 1;
-                let mut y = 0.;
-                for item in items.iter() {
-                    let h = item.dimensions.margin_box().height;
-                    // A trailing margin at a column break is discarded.
-                    let required = h - item.dimensions.margin.bottom.max(0.);
-                    if required > mid {
-                        used = n.saturating_add(1);
-                        break;
-                    }
-                    if y + required > mid {
-                        used += 1;
-                        y = 0.;
-                    }
-                    y += h;
-                }
-                if used <= n {
-                    high = mid;
-                } else {
-                    low = mid;
-                }
-            }
+            let high = balanced_extent(items, n, bottom - top, |item| {
+                (
+                    item.dimensions.margin_box().height,
+                    item.dimensions.margin.bottom,
+                )
+            });
             let (mut column, mut y) = (0, 0.);
             for item in items.iter_mut() {
                 let rect = item.dimensions.margin_box();
@@ -2680,7 +2872,21 @@ pub(crate) fn layout_multicol(
     } else {
         1
     };
-    boxx.column_geometry = Some((count.max(col + 1), col_width + gap));
+    // Fragmentation assigns columns in flow order. In horizontal RTL
+    // the first column starts at the right edge of the content box.
+    let stride = col_width + gap;
+    if !vertical && cs.direction == style::Direction::Rtl && stride > 0. {
+        for child in &mut boxx.children {
+            if is_out_of_flow(child, styles)
+                || style_of(child, styles).is_some_and(|s| s.column_span_all)
+            {
+                continue;
+            }
+            let column = ((child.dimensions.margin_box().x - content.x) / stride).round();
+            translate_layout_subtree(child, (n as f32 - 1. - 2. * column) * stride, 0.);
+        }
+    }
+    boxx.column_geometry = Some((count.max(col + 1), stride));
     resolve_out_of_flow(boxx, ctx, styles, measurer);
     (bottom - content.y).max(0.)
 }
@@ -3322,7 +3528,15 @@ pub(crate) fn resolve_out_of_flow(
     // The out-of-flow box's static position (used for the resolved value when both opposite insets
     // are `auto`) is its hypothetical in-flow origin — approximated by this parent's content-box
     // top-left. Captured before the loop so each child sees the same parent content rect.
-    let parent_content = boxx.dimensions.content;
+    let mut parent_content = boxx.dimensions.content;
+    // Normal flow used the scrollport before the outer dimensions were
+    // restored. Static positions use those same inline and block edges.
+    if let Some(cs) = style_of(boxx, styles).filter(|_| boxx.style.clips_overflow) {
+        inset_scrollport(
+            &mut parent_content,
+            cs.scrollbar_gutters(false, boxx.style.auto_scrollbar),
+        );
+    }
     let is_grid_parent = matches!(
         display_of(boxx, styles),
         style::Display::Grid | style::Display::InlineGrid
@@ -3536,6 +3750,10 @@ pub(crate) fn resolve_out_of_flow(
                                 parent,
                                 true,
                                 static_rect.width - bounds.width,
+                                (owns_grid_cb && grid_cb.is_some()).then(|| {
+                                    let start = ctx.positioned.x - static_rect.x;
+                                    (start, start + ctx.positioned.width - bounds.width)
+                                }),
                             )
                     } else {
                         0.
@@ -3551,6 +3769,10 @@ pub(crate) fn resolve_out_of_flow(
                                 parent,
                                 false,
                                 static_rect.height - bounds.height,
+                                (owns_grid_cb && grid_cb.is_some()).then(|| {
+                                    let start = ctx.positioned.y - static_rect.y;
+                                    (start, start + ctx.positioned.height - bounds.height)
+                                }),
                             )
                     } else {
                         0.
@@ -3819,19 +4041,56 @@ fn layout_position_candidate(
         replaced_h = size.height;
     }
 
+    // The containing block's logical start wins when opposing insets
+    // overconstrain an axis, independently of the positioned child's flow.
+    let (cb_mode, cb_direction) = if cs.position == style::Position::Fixed {
+        ctx.fixed_flow
+    } else {
+        ctx.positioned_flow
+    };
+    let cb_vertical = cb_mode != style::WritingMode::HorizontalTb;
+    // Opposing insets stretch an automatic size only for normal or
+    // stretch alignment. A baseline fallback keeps its intrinsic size.
+    let (align_x, align_y) = if cb_vertical {
+        (&cs.align_self_css, &cs.justify_self)
+    } else {
+        (&cs.justify_self, &cs.align_self_css)
+    };
+    let fills = |value: &str| matches!(value, "" | "auto" | "normal" | "stretch");
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
     let explicit_h = explicit_h
         .or_else(|| {
             // The UA sizes a modal dialog to its contents even with both
             // viewport insets specified. A definite author height still wins.
-            if replaced || cs.modal_backdrop.is_some() {
+            if replaced || cs.modal_backdrop.is_some() || !fills(align_y) {
                 return None;
             }
             Some(
                 (cb.height - inset_top? - inset_bottom? - margin.top - margin.bottom - own_v_edges)
                     .max(0.0),
             )
+        })
+        .or_else(|| {
+            // With one definite inset, vertical text fits the remaining
+            // inline extent before its block width is measured.
+            if cs.writing_mode == style::WritingMode::HorizontalTb
+                || replaced
+                || inset_top.is_some() == inset_bottom.is_some()
+            {
+                return None;
+            }
+            let available = cb.height - inset_top.or(inset_bottom)?;
+            let limit = crate::grid::fit_vertical_text(boxx, available, styles, measurer)?;
+            let preferred = crate::intrinsic::intrinsic_line_width(
+                &boxx.children,
+                boxx,
+                styles,
+                measurer,
+                0.,
+                false,
+            );
+            (preferred > limit).then_some(limit)
         })
         .or_else(|| boxx.editor_height(measurer))
         .map(|h| clamp_height(boxx, h, cb.height, styles));
@@ -3863,7 +4122,7 @@ fn layout_position_candidate(
         } else {
             (height * ratio).max(0.0)
         }
-    } else if let (Some(l), Some(r)) = (inset_left, inset_right) {
+    } else if let (Some(l), Some(r)) = (inset_left.filter(|_| fills(align_x)), inset_right) {
         (cb.width - l - r - horizontal).max(0.0)
     } else {
         let intrinsic = intrinsic_width(boxx, styles, measurer);
@@ -3919,14 +4178,6 @@ fn layout_position_candidate(
             .map(|height| clamp_height(boxx, height, cb.height, styles))
     });
 
-    // The containing block's logical start wins when opposing insets
-    // overconstrain an axis, independently of the positioned child's flow.
-    let (cb_mode, cb_direction) = if cs.position == style::Position::Fixed {
-        ctx.fixed_flow
-    } else {
-        ctx.positioned_flow
-    };
-    let cb_vertical = cb_mode != style::WritingMode::HorizontalTb;
     let right_start = if cb_vertical {
         cb_mode.block_reversed()
     } else {

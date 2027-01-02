@@ -490,6 +490,8 @@ pub(crate) fn parse_items_value(
         "center",
         "flex-start",
         "flex-end",
+        "flow-start",
+        "flow-end",
     ];
     if single.contains(&canonical)
         || (justify && matches!(canonical, "left" | "right"))
@@ -3441,7 +3443,22 @@ pub(crate) fn apply_declaration(
                 .extra_properties
                 .insert("appearance".into(), value.into());
         }
-        "text-orientation" => {
+        "baseline-source" => {
+            let lower = val.trim().to_ascii_lowercase();
+            let value = match lower.as_str() {
+                "first" | "last" | "auto" => lower.as_str(),
+                "initial" | "unset" => "auto",
+                "inherit" => parent
+                    .extra_properties
+                    .get("baseline-source")
+                    .map_or("auto", String::as_str),
+                _ => return,
+            };
+            style
+                .extra_properties
+                .insert("baseline-source".into(), value.into());
+        }
+        "text-orientation" | "-webkit-text-orientation" => {
             style.text_orientation = match val.trim().to_ascii_lowercase().as_str() {
                 "inherit" | "unset" => parent.text_orientation,
                 "mixed" | "initial" => TextOrientation::Mixed,
@@ -3840,8 +3857,10 @@ pub(crate) fn apply_declaration(
                 } else {
                     match position {
                         "stretch" | "normal" => AlignItems::Stretch,
-                        "flex-start" | "start" | "self-start" => AlignItems::FlexStart,
-                        "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
+                        "flex-start" | "flow-start" | "start" | "self-start" => {
+                            AlignItems::FlexStart
+                        }
+                        "flex-end" | "flow-end" | "end" | "self-end" => AlignItems::FlexEnd,
                         "center" => AlignItems::Center,
                         "baseline" => AlignItems::Baseline,
                         _ => style.align_items,
@@ -3976,8 +3995,10 @@ pub(crate) fn apply_declaration(
                     match position {
                         "auto" => AlignSelf::Auto,
                         "stretch" | "normal" => AlignSelf::Stretch,
-                        "flex-start" | "start" | "self-start" => AlignSelf::FlexStart,
-                        "flex-end" | "end" | "self-end" => AlignSelf::FlexEnd,
+                        "flex-start" | "flow-start" | "start" | "self-start" => {
+                            AlignSelf::FlexStart
+                        }
+                        "flex-end" | "flow-end" | "end" | "self-end" => AlignSelf::FlexEnd,
                         "center" => AlignSelf::Center,
                         "baseline" => AlignSelf::Baseline,
                         _ => style.align_self,

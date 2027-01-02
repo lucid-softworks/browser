@@ -2774,6 +2774,160 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_binary_key_order() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([99, 1, 255, 88]);
+            const view = new DataView(bytes.buffer, 1, 2);
+            const keys = ["z", new ArrayBuffer(0), new Uint8Array([1]), view,
+                          new Uint8Array([2]), []];
+            for (let i = 0; i < keys.length; ++i) {
+                for (let j = 0; j < keys.length; ++j) {
+                    if (indexedDB.cmp(keys[i], keys[j]) !== Math.sign(i - j))
+                        throw new Error("wrong order at " + i + "," + j);
+                }
+            }
+            indexedDB.cmp([view], [new Uint8Array([1, 255]).buffer])
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("0"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_range_snapshots_view_bytes() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([9, 1, 2, 9]);
+            const range = IDBKeyRange.bound(bytes.subarray(1, 3), new Uint8Array([3]), false, true);
+            bytes.fill(0);
+            const lower = new Uint8Array(range.lower);
+            const log = [range.lower instanceof ArrayBuffer, lower.join(",")];
+            lower.fill(9);
+            log.push(range.includes(new Uint8Array([1, 2])), range.includes(new Uint8Array([3])));
+            log.join("|")
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true|1,2|true|false"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_rejects_invalid_buffers() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const buf = new ArrayBuffer(4);
+            const invalid = [buf, new Uint8Array(buf), new DataView(buf), {byteLength: 4}];
+            structuredClone(buf, {transfer: [buf]});
+            if (typeof SharedArrayBuffer === "function") {
+                const shared = new SharedArrayBuffer(4);
+                invalid.push(shared, new Uint8Array(shared), new DataView(shared));
+            }
+            invalid.every(key => {
+                try { indexedDB.cmp(key, 0); } catch (e) { return e.name === "DataError"; }
+                return false;
+            })
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_snapshots_queued_keys() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items");
+                const bytes = new Uint8Array([9, 1, 2, 9]);
+                const add = store.add("first", new DataView(bytes.buffer, 1, 2));
+                const get = store.get(bytes.subarray(1, 3));
+                bytes.fill(0);
+                add.onsuccess = () => console.log(add.result instanceof ArrayBuffer);
+                get.onsuccess = () => console.log(get.result);
+                const all = store.getAllKeys();
+                all.onsuccess = () => console.log(new Uint8Array(all.result[0]).join(","));
+                const duplicate = store.add("second", new Uint8Array([1, 2]).buffer);
+                duplicate.onerror = () => console.log(duplicate.error.name);
+            };
+            "#,
+        );
+        assert_eq!(
+            out.console,
+            ["true", "first", "1,2", "ConstraintError"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn indexeddb_binary_index_cursor_keeps_its_position() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary-index");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items", {keyPath: "id"});
+                const index = store.createIndex("byTag", "tag");
+                for (const n of [2, 1]) {
+                    store.add({id: [new Uint8Array([n])], tag: new Uint8Array([3])});
+                }
+                const read = index.openKeyCursor(IDBKeyRange.only(new Uint8Array([3])));
+                read.onsuccess = () => {
+                    const cursor = read.result;
+                    if (!cursor) return;
+                    const pk = cursor.primaryKey[0];
+                    console.log([cursor.key instanceof ArrayBuffer, pk instanceof ArrayBuffer,
+                                 new Uint8Array(pk)[0]].join(","));
+                    new Uint8Array(cursor.key).fill(255);
+                    new Uint8Array(pk).fill(255);
+                    cursor.continue();
+                };
+            };
+            "#,
+        );
+        assert_eq!(out.console, ["true,true,1", "true,true,2"], "{out:?}");
+    }
+
+    #[test]
+    fn indexeddb_binary_cursor_update_result_is_independent_of_position() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const req = indexedDB.open("binary-update");
+            req.onupgradeneeded = () => {
+                const store = req.result.createObjectStore("items", {keyPath: "id"});
+                const index = store.createIndex("byTag", "tag");
+                for (const n of [1, 2]) {
+                    store.add({id: [new Uint8Array([n])], tag: new Uint8Array([3])});
+                }
+                const read = index.openCursor();
+                read.onsuccess = () => {
+                    const cursor = read.result;
+                    if (!cursor) return;
+                    const id = new Uint8Array(cursor.primaryKey[0])[0];
+                    console.log("visited " + id);
+                    if (id !== 1) return;
+                    const update = cursor.update(cursor.value);
+                    update.onsuccess = () => {
+                        const key = new Uint8Array(update.result[0]);
+                        console.log("updated " + key[0]);
+                        key.fill(255);
+                        cursor.continue();
+                    };
+                };
+            };
+            "#,
+        );
+        assert_eq!(
+            out.console,
+            ["visited 1", "updated 1", "visited 2"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn indexeddb_reverse_index_cursor_and_request_errors() {
         let out = env_eval(
             "https://example.com/",
@@ -5587,6 +5741,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_container_query_updates_after_resizing_the_parent() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            document.body.innerHTML = '<style>#panel{height:12px}@container (width < 120px){#panel{display:none}}</style><div id="grid" style="display:grid;width:80px"><div style="container-type:inline-size;width:100%"><div id="panel"></div></div></div>';
+            var grid=document.getElementById("grid"), panel=document.getElementById("panel");
+            var results=[getComputedStyle(panel).display,panel.offsetHeight];
+            grid.style.width="160px";
+            results.push(panel.offsetHeight,getComputedStyle(panel).display);
+            grid.style.width="80px";
+            results.push(panel.offsetHeight);
+            results.join("|")
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("none|0|12|block|0"));
+    }
+
+    #[test]
     fn computed_grid_item_minimum_skips_contents_ancestors() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(doc,vec![r#"
@@ -5638,6 +5809,29 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("rgb(255, 0, 0)"));
+    }
+
+    #[test]
+    fn computed_border_shorthands_match_their_longhands() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const el = document.body.appendChild(document.createElement('div'));
+                const cs = getComputedStyle(el);
+                el.style.cssText = 'border-bottom:2px solid black';
+                const one = [cs.borderBottom, cs.borderTop, cs.border].join('|');
+                el.style.cssText = 'border:1px dotted red';
+                [one, cs.getPropertyValue('border'), cs.borderStyle].join('|')
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("2px solid rgb(0, 0, 0)|0px none rgb(0, 0, 0)||1px dotted rgb(255, 0, 0)|dotted")
+        );
     }
 
     #[test]
@@ -15925,6 +16119,88 @@ mod tests {
     }
 
     #[test]
+    fn form_controls_sharing_a_name_return_a_live_radio_node_list() {
+        let doc = html::parse(
+            "<input form=f name=b id=outside><form id=f><input name=b><input id=b><input name=solo></form>",
+        );
+        let script = r#"
+            const f = document.getElementById('f'), list = f.elements, b = list.b;
+            const a = [Object.prototype.toString.call(list), list instanceof HTMLCollection,
+                Object.prototype.toString.call(b), b instanceof NodeList, b.length,
+                b[0] === list.outside, b.item(2) === list[2], b[3], [...b].length,
+                list.namedItem('b') instanceof RadioNodeList, list.namedItem('solo') === list[3],
+                list.namedItem(''), list.namedItem('none'), list.none,
+                Object.getOwnPropertyDescriptor(list, 'b').value.length];
+            b[0].remove();
+            a.push(b.length, b[0] === list[0]);
+            const extra = f.appendChild(document.createElement('select'));
+            extra.name = 'b';
+            a.push(b.length, b[2] === extra);
+            list[0].name = '';
+            extra.remove();
+            a.push(b.length, list.b === b[0]);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(concat!(
+                "[object HTMLFormControlsCollection]|true|[object RadioNodeList]|true|3|",
+                "true|true||3|true|true||||3|2|true|3|true|1|true"
+            ))
+        );
+    }
+
+    #[test]
+    fn radio_node_list_value_reads_and_checks_radio_buttons() {
+        let doc = html::parse(
+            "<form id=f><input type=checkbox name=r value=box checked><input type=radio name=r>\
+             <input type=radio name=r value=2><input type=radio name=r value=\u{e9}></form>",
+        );
+        let script = r#"
+            const list = document.getElementById('f').elements, r = list.r, a = [r.value];
+            const state = () => a.push(r.value + [...r].map(e => +e.checked).join(''));
+            list[1].checked = true; state();
+            r.value = '2'; state();
+            r.value = 'box'; state();
+            r.value = '\u00e9'; state();
+            r.value = 'on'; state();
+            const thrown = f => { try { f(); return 'none' } catch (e) { return e.name } };
+            const value = Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value');
+            a.push(thrown(() => value.get.call(document.querySelectorAll('input'))),
+                thrown(() => HTMLFormControlsCollection.prototype.namedItem.call(document.forms, 'f')),
+                thrown(() => new RadioNodeList()));
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("|on1100|21010|21010|\u{e9}1001|on1100|TypeError|TypeError|TypeError")
+        );
+    }
+
+    #[test]
+    fn fieldset_elements_lists_descendant_controls() {
+        let doc = html::parse(
+            "<form id=f></form><fieldset id=s><input type=image name=a><div><input form=f name=a>\
+             <fieldset name=inner><output name=o></output></fieldset></div></fieldset><input name=a>",
+        );
+        let script = r#"
+            const s = document.getElementById('s'), list = s.elements;
+            const a = [list === s.elements, list instanceof HTMLFormControlsCollection,
+                list.length, list.a.length, list.o === list.inner.elements[0]];
+            list.inner.remove();
+            a.push(list.length, s.length);
+            a.join('|')
+        "#;
+        let (_, out) = run_with_dom(doc, vec![script.into()], "https://example.test/");
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(out[0].value.as_deref(), Some("true|true|4|2|true|2|"));
+    }
+
+    #[test]
     fn live_table_collections_follow_section_and_cell_moves() {
         let doc = html::parse("<body><table id=t><tfoot><tr></tr></tfoot><tbody><tr><th>A</th><td>B</td></tr></tbody><thead><tr></tr></thead></table>");
         let script = r#"
@@ -16104,6 +16380,26 @@ mod tests {
             out[0].value.as_deref(),
             Some("auto|visible|auto|hidden|clip|visible")
         );
+    }
+
+    #[test]
+    fn sticky_grid_offsets_use_the_aligned_grid_area() {
+        let doc = html::parse(
+            r#"<body><div style="display:grid;position:relative;overflow:auto;
+                  width:180px;height:140px;grid:60px 80px / 70px 110px">
+                <div style="width:10px;height:10px"></div>
+                <div id="target" style="grid-area:2/2;align-self:center;position:sticky;
+                    top:0;width:20px;height:20px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"const item = document.getElementById("target");
+                    [item.offsetLeft, item.offsetTop].join(",")"#
+                .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("70,90"), "{out:?}");
     }
 
     #[test]

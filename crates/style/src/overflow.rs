@@ -185,14 +185,16 @@ impl crate::ComputedStyle {
             .extra_properties
             .get("scrollbar-gutter")
             .map_or("auto", String::as_str);
-        let size = match self
+        let [width, height] = match self
             .extra_properties
             .get("scrollbar-width")
             .map(String::as_str)
         {
             Some("none") => return edges,
-            Some("thin") => 6.,
-            _ => 12.,
+            Some("thin") => [6.; 2],
+            _ => self
+                .scrollbar_dimensions
+                .map(|length| length.unwrap_or(12.).max(0.)),
         };
         let [x, y] = self.scrollbar_tracks(overflows);
         let horizontal = self.writing_mode == crate::WritingMode::HorizontalTb;
@@ -207,18 +209,18 @@ impl crate::ComputedStyle {
         let rtl = self.direction == crate::Direction::Rtl;
         if y || (stable && horizontal) {
             if (horizontal && both) || (horizontal && rtl) {
-                edges.left = size;
+                edges.left = width;
             }
             if (horizontal && both) || !horizontal || !rtl {
-                edges.right = size;
+                edges.right = width;
             }
         }
         if x || (stable && !horizontal) {
             if !horizontal && (both || rtl) {
-                edges.top = size;
+                edges.top = height;
             }
             if horizontal || both || !rtl {
-                edges.bottom = size;
+                edges.bottom = height;
             }
         }
         edges
