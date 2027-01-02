@@ -10680,6 +10680,32 @@ mod tests {
     }
 
     #[test]
+    fn vertical_rtl_grid_resolves_physical_alignment_for_tracks_and_items() {
+        for (content, items, expected) in [
+            ("left", "left", 0.),
+            ("left", "right", 30.),
+            ("right", "left", 60.),
+            ("right", "right", 90.),
+            ("start", "start", 90.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid;writing-mode:vertical-rl;direction:rtl;grid:20px / 40px;height:100px;justify-content:{content};justify-items:{items}"
+            ));
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", "height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, item).y - rect_of(&tree, grid).y,
+                expected,
+                "{content} {items}"
+            );
+        }
+    }
+
+    #[test]
     fn grid_vertical_tracks_use_logical_lines_and_physical_sizes() {
         for (mode, direction, x, y) in [
             ("vertical-lr", "ltr", 45., 33.),

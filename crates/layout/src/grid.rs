@@ -112,9 +112,10 @@ pub(crate) fn alignment_offset(
     } else {
         match position {
             "center" => return free * 0.5,
-            "left" if horizontal => false,
-            "right" if horizontal => true,
-            "right" => !reversed,
+            // Physical alignment is independent of the inline direction.
+            // On a vertical inline axis left maps to top and right to bottom.
+            "left" => false,
+            "right" => true,
             "baseline" if alignment.starts_with("last ") => !reversed,
             "self-start" => reversed_axis(item, horizontal),
             "self-end" => !reversed_axis(item, horizontal),
@@ -491,6 +492,118 @@ fn transferred_ratio_width(
     })
 }
 
+fn column_baseline(
+    child: &LayoutBox,
+    s: &style::ComputedStyle,
+    cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<(bool, f32)> {
+    let vertical = cs.writing_mode != style::WritingMode::HorizontalTb;
+    let rtl = reversed_axis(cs, true);
+    let last = match item_alignment(s, cs, true) {
+        "baseline" | "first baseline" => false,
+        "last baseline" => true,
+        _ => return None,
+    };
+    if s.margin_auto[1] || s.margin_auto[3] {
+        return None;
+    }
+    let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
+    let from_right = (if parallel {
+        s.writing_mode.block_reversed()
+    } else {
+        rtl
+    }) ^ last;
+    let align_right = from_right;
+    let d = &child.dimensions;
+    let margin = if align_right {
+        d.margin.right
+    } else {
+        d.margin.left
+    };
+    let border = if align_right {
+        d.border.right
+    } else {
+        d.border.left
+    };
+    let padding = if align_right {
+        d.padding.right
+    } else {
+        d.padding.left
+    };
+    let sideways = s
+        .extra_properties
+        .get("text-orientation")
+        .is_some_and(|v| v == "sideways");
+    let offset = if parallel && vertical && child.children.is_empty() && !sideways {
+        margin + intrinsic_width(child, styles, measurer) * 0.5
+    } else if parallel && !child.children.is_empty() {
+        let line = s
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
+        let distance = if let Some((extent, first, end)) =
+            crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
+        {
+            // The last line is measured from the end of the
+            // line stack. Account for unused space between that
+            // stack and the content edge of a definite block.
+            let end = if last && !child.style.clips_overflow {
+                let decorated = d.border.left + d.border.right + d.padding.left + d.padding.right;
+                explicit_width(child, styles).map_or(end, |width| {
+                    let content = if s.box_sizing == style::BoxSizing::BorderBox {
+                        (width - decorated).max(0.)
+                    } else {
+                        width
+                    };
+                    end + content - extent
+                })
+            } else {
+                end
+            };
+            if let [atomic] = child.children.as_slice() {
+                // Top/bottom aligned inlines do not contribute
+                // to the line's baseline strut. In vertical-lr
+                // the physical top edge is the block end.
+                let strut = line.min(first * 2.);
+                match atomic.style.vertical_align {
+                    style::VerticalAlign::Top if align_right => strut * 0.5,
+                    style::VerticalAlign::Bottom if !align_right => strut * 0.5,
+                    style::VerticalAlign::Top | style::VerticalAlign::Bottom => {
+                        first * 2. - strut * 0.5
+                    }
+                    _ if last => end,
+                    _ => first,
+                }
+            } else if last {
+                end
+            } else {
+                first
+            }
+        } else if sideways {
+            (line - s.font_size) * 0.5 + s.font_size * if align_right { 0.8 } else { 0.2 }
+        } else {
+            line * 0.5
+        };
+        margin + border + padding + distance
+    } else if !align_right && (!vertical || sideways) {
+        // Sideways text in vertical-lr uses the alphabetic
+        // baseline at the orthogonal box's left border edge.
+        margin
+    } else {
+        intrinsic_width(child, styles, measurer) + margin
+    };
+    Some((from_right, offset))
+}
+
+#[derive(Default)]
+struct SharedRows {
+    count: usize,
+    height: Option<f32>,
+    // Distances from the parent column edges in local track order.
+    baselines: Vec<[f32; 2]>,
+}
+
 /// Return each shared column's minimum and maximum outer contributions.
 /// Subgrids pass their children's sizes through nested shared axes, adding
 /// only their own extra margins at each level.
@@ -498,7 +611,7 @@ fn subgrid_column_sizes(
     sub: &LayoutBox,
     s: &style::ComputedStyle,
     mut names: Vec<Vec<String>>,
-    inherited_rows: (usize, Option<f32>),
+    inherited_rows: SharedRows,
     parent_gap: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
@@ -507,7 +620,7 @@ fn subgrid_column_sizes(
     let horizontal = s.writing_mode == style::WritingMode::HorizontalTb;
     add_local_names(&mut names, s, horizontal);
     let rows = if shares_grid_axis(s, !horizontal) {
-        inherited_rows.0
+        inherited_rows.count
     } else if horizontal {
         s.grid_template_rows.len()
     } else {
@@ -522,7 +635,7 @@ fn subgrid_column_sizes(
             ^ !horizontal);
     let row_height = if shares_grid_axis(s, !horizontal) {
         let d = &sub.dimensions;
-        inherited_rows.1.map(|h| {
+        inherited_rows.height.map(|h| {
             (h - d.margin.top
                 - d.margin.bottom
                 - d.padding.top
@@ -558,7 +671,7 @@ fn subgrid_column_sizes(
     // Track indices are local to this subgrid. Map them to physical
     // edges before adding decoration and passing contributions upward.
     let reversed = reversed_axis(s, true);
-    let extra = |col: usize| {
+    let offsets = |col: usize| {
         let col = if reversed { count - col - 1 } else { col };
         let left = if col == 0 {
             d.padding.left + d.margin.left + d.border.left
@@ -570,8 +683,17 @@ fn subgrid_column_sizes(
         } else {
             half
         };
-        left + right
+        [left, right]
     };
+    let extra = |col| offsets(col).iter().sum::<f32>();
+    // Baseline alignment can increase a descendant's contribution
+    // when a sibling outside the subgrid sets the shared baseline.
+    let mut groups = inherited_rows.baselines;
+    for (col, group) in groups.iter_mut().enumerate() {
+        let [left, right] = offsets(col);
+        group[0] -= left;
+        group[1] -= right;
+    }
     let mut sizes: Vec<_> = (0..count)
         .map(|i| (extra(i).max(0.), extra(i).max(0.)))
         .collect();
@@ -632,7 +754,18 @@ fn subgrid_column_sizes(
                 child,
                 nested,
                 inherited,
-                (row_span, row_height),
+                SharedRows {
+                    count: row_span,
+                    height: row_height,
+                    baselines: {
+                        let mut local_groups =
+                            groups.get(local..local + span).unwrap_or_default().to_vec();
+                        if reverse {
+                            local_groups.reverse();
+                        }
+                        local_groups
+                    },
+                },
                 gap,
                 styles,
                 measurer,
@@ -678,7 +811,14 @@ fn subgrid_column_sizes(
             }
             continue;
         }
-        let outer = edges + if any_lane { largest } else { extra(local) };
+        let shim = groups
+            .get(local)
+            .and_then(|group| {
+                let (right, offset) = column_baseline(child, style?, s, styles, measurer)?;
+                Some((group[usize::from(right)] - offset).max(0.))
+            })
+            .unwrap_or_default();
+        let outer = edges + shim + if any_lane { largest } else { extra(local) };
         let target = if any_lane {
             &mut auto
         } else {
@@ -1765,7 +1905,7 @@ pub(crate) fn layout_grid(
                             child,
                             s,
                             vec![vec![]; 2],
-                            (1, None),
+                            SharedRows::default(),
                             gap,
                             styles,
                             measurer,
@@ -2549,99 +2689,11 @@ pub(crate) fn layout_grid(
             let Some(s) = style_of(child, styles) else {
                 continue;
             };
-            let last = match item_alignment(s, cs, true) {
-                "baseline" | "first baseline" => false,
-                "last baseline" => true,
-                _ => continue,
-            };
-            if s.margin_auto[1] || s.margin_auto[3] || p.lane.is_some() || cyclic_x.contains(&p.idx)
-            {
+            if p.lane.is_some() || cyclic_x.contains(&p.idx) {
                 continue;
             }
-            let parallel = s.writing_mode != style::WritingMode::HorizontalTb;
-            let from_right = (if parallel {
-                s.writing_mode.block_reversed()
-            } else {
-                rtl
-            }) ^ last;
-            let align_right = from_right;
-            let d = &child.dimensions;
-            let margin = if align_right {
-                d.margin.right
-            } else {
-                d.margin.left
-            };
-            let border = if align_right {
-                d.border.right
-            } else {
-                d.border.left
-            };
-            let padding = if align_right {
-                d.padding.right
-            } else {
-                d.padding.left
-            };
-            let sideways = s
-                .extra_properties
-                .get("text-orientation")
-                .is_some_and(|v| v == "sideways");
-            let offset = if parallel && vertical && child.children.is_empty() && !sideways {
-                margin + intrinsic_width(child, styles, measurer) * 0.5
-            } else if parallel && !child.children.is_empty() {
-                let line = s
-                    .line_height
-                    .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
-                let distance = if let Some((extent, first, end)) =
-                    crate::intrinsic::vertical_atomic_metrics(child, styles, measurer)
-                {
-                    // The last line is measured from the end of the
-                    // line stack. Account for unused space between that
-                    // stack and the content edge of a definite block.
-                    let end = if last && !child.style.clips_overflow {
-                        let decorated =
-                            d.border.left + d.border.right + d.padding.left + d.padding.right;
-                        explicit_width(child, styles).map_or(end, |width| {
-                            let content = if s.box_sizing == style::BoxSizing::BorderBox {
-                                (width - decorated).max(0.)
-                            } else {
-                                width
-                            };
-                            end + content - extent
-                        })
-                    } else {
-                        end
-                    };
-                    if let [atomic] = child.children.as_slice() {
-                        // Top/bottom aligned inlines do not contribute
-                        // to the line's baseline strut. In vertical-lr
-                        // the physical top edge is the block end.
-                        let strut = line.min(first * 2.);
-                        match atomic.style.vertical_align {
-                            style::VerticalAlign::Top if align_right => strut * 0.5,
-                            style::VerticalAlign::Bottom if !align_right => strut * 0.5,
-                            style::VerticalAlign::Top | style::VerticalAlign::Bottom => {
-                                first * 2. - strut * 0.5
-                            }
-                            _ if last => end,
-                            _ => first,
-                        }
-                    } else if last {
-                        end
-                    } else {
-                        first
-                    }
-                } else if sideways {
-                    (line - s.font_size) * 0.5 + s.font_size * if align_right { 0.8 } else { 0.2 }
-                } else {
-                    line * 0.5
-                };
-                margin + border + padding + distance
-            } else if !align_right && (!vertical || (!parallel && sideways)) {
-                // Sideways text in vertical-lr uses the alphabetic
-                // baseline at the orthogonal box's left border edge.
-                margin
-            } else {
-                intrinsic_width(child, styles, measurer) + margin
+            let Some((from_right, offset)) = column_baseline(child, s, cs, styles, measurer) else {
+                continue;
             };
             let column = if from_right ^ rtl {
                 p.col + p.col_span - 1
@@ -2650,7 +2702,7 @@ pub(crate) fn layout_grid(
             };
             let direction = usize::from(from_right);
             x_groups[column][direction] = x_groups[column][direction].max(offset);
-            x_baselines[p.idx] = Some((column, direction, offset, align_right));
+            x_baselines[p.idx] = Some((column, direction, offset, from_right));
         }
 
         (x_baselines, x_groups)
@@ -2952,6 +3004,7 @@ pub(crate) fn layout_grid(
     // A subgrid's children participate directly in the shared tracks.
     // Its outer edges are extra margins only for the outermost tracks.
     let mut shared_columns = false;
+    let has_column_baselines = x_baselines.iter().any(Option::is_some);
     for p in &mut placed {
         let sub = &boxx.children[p.idx];
         let Some(s) = style_of(sub, styles) else {
@@ -3101,7 +3154,19 @@ pub(crate) fn layout_grid(
             sub,
             s,
             names,
-            (p.row_span, height),
+            SharedRows {
+                count: p.row_span,
+                height,
+                baselines: if (ambiguous && p.col_span < num_cols) || !has_column_baselines {
+                    Vec::new()
+                } else {
+                    let mut groups = x_groups[p.col..p.col + p.col_span].to_vec();
+                    if reverse {
+                        groups.reverse();
+                    }
+                    groups
+                },
+            },
             cs.column_gap,
             styles,
             measurer,
@@ -3344,6 +3409,7 @@ pub(crate) fn layout_grid(
         boxx.dimensions.content.width = content.width;
     }
     if (shared_columns
+        || has_column_baselines && !row_lanes && !cs.width_min_content
         || implicit_flex
         || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
         && cs.display == style::Display::InlineGrid
@@ -3416,16 +3482,17 @@ pub(crate) fn layout_grid(
             }
         }
     }
-    let baseline_sized = cs.float != style::Float::None
+    let baseline_sized = (cs.float != style::Float::None
+        || (cs.display == style::Display::InlineGrid && !row_lanes && !subgrid[0]))
         && cs.width.is_none()
         && cs.width_pct.is_none()
-        && x_baselines.iter().any(Option::is_some);
+        && has_column_baselines;
     let available = if min_constraint {
         // The minimum constraint provides a definite lower bound on
         // available space even when preferred width is min-content.
         clamp_width(boxx, 0., content.width, styles)
     } else if baseline_sized && !flexible && !stretch {
-        // A shrink-to-fit float's preferred size includes the baseline
+        // A shrink-to-fit grid's preferred size includes the baseline
         // adjustment, even when the sizing function has a zero floor.
         content.width.max(
             col_tracks
@@ -3893,6 +3960,18 @@ pub(crate) fn layout_grid(
             // only after its tracks have been measured.
             if let Some((_, _, offset, right)) = &mut x_baselines[p.idx] {
                 let last = *right != ccs.writing_mode.block_reversed();
+                // A synthesized alphabetic baseline follows the used
+                // border edge after percentages and wrapping resolve.
+                if *right
+                    && (ccs.writing_mode == style::WritingMode::HorizontalTb
+                        || child.children.is_empty())
+                    && ccs
+                        .extra_properties
+                        .get("text-orientation")
+                        .is_some_and(|v| v == "sideways")
+                {
+                    *offset = cw + edges_h - m.left;
+                }
                 if let Some(distance) = child
                     .grid_geometry
                     .as_ref()
@@ -3950,7 +4029,14 @@ pub(crate) fn layout_grid(
                     // The baseline offset is relative to the margin box.
                     // Convert a declared border-box height to content size
                     // before adding padding and borders to the measurement.
-                    explicit_height(child, styles).map_or(laid, |h| {
+                    let definite = explicit_height(child, styles).or_else(|| {
+                        let fraction = ccs.height_pct?;
+                        if column_lanes || !child.children.is_empty() {
+                            return None;
+                        }
+                        Some(inline_basis(p.row, p.row_span)? * fraction + ccs.height_pct_offset)
+                    });
+                    definite.map_or(laid, |h| {
                         if ccs.box_sizing == style::BoxSizing::BorderBox {
                             (h - b.top - b.bottom - pad.top - pad.bottom).max(0.)
                         } else {
@@ -3963,7 +4049,17 @@ pub(crate) fn layout_grid(
                 let height = clamp_height(child, height, 0., styles);
                 child.dimensions.content.height = height;
                 mbox_h[p.idx] = height + edges_v;
-                let baseline = if ccs.writing_mode != style::WritingMode::HorizontalTb
+                let baseline = if vertical
+                    && ccs.writing_mode != style::WritingMode::HorizontalTb
+                    && !ccs
+                        .extra_properties
+                        .get("text-orientation")
+                        .is_some_and(|v| v == "sideways")
+                {
+                    // A vertical inline axis uses a central baseline for
+                    // boxes that cannot supply a horizontal line.
+                    m.top + (height + b.top + b.bottom + pad.top + pad.bottom) * 0.5
+                } else if ccs.writing_mode != style::WritingMode::HorizontalTb
                     || child.children.is_empty()
                 {
                     // Incompatible writing modes have no parallel line box.
@@ -4265,8 +4361,12 @@ pub(crate) fn layout_grid(
         "flex-end" | "flow-end" if column_lanes && fill_reverse => "start",
         value => value,
     };
-    let (lead, distributed) =
-        track_distribution(&row_tmpl, total_h - natural_height, block_alignment, false);
+    let (lead, distributed) = track_distribution(
+        &row_tmpl,
+        total_h - natural_height,
+        block_alignment,
+        reverse_y,
+    );
     cs.row_gap += distributed;
     let row_y = track_offsets(&row_tmpl, &row_heights, cs.row_gap, lead);
 
