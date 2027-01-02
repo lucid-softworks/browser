@@ -777,6 +777,18 @@ pub(crate) struct RunFont<'a> {
 }
 
 impl RunFont<'_> {
+    // Synthetic cells use integer bitmap bearings. Snap the pitch once
+    // so repeated glyphs occupy the same columns in every cell. Retain
+    // fractional advances at tiny sizes where rounding would erase them.
+    fn synthetic_cell_width(&self, px: f32) -> f32 {
+        let width = self.fallback.advance('0', px);
+        if width < 1. {
+            width
+        } else {
+            width.round()
+        }
+    }
+
     pub(crate) fn with_combination(mut self, combined: bool) -> Self {
         self.combined = combined;
         self
@@ -985,7 +997,7 @@ impl GlyphRasterizer for RunFont<'_> {
         }
         let advance = self.fallback.advance(ch, px);
         if self.fixed_pitch && advance > 0. {
-            self.fallback.advance('0', px)
+            self.synthetic_cell_width(px)
         } else {
             self.bold_advance(ch, advance)
         }
@@ -1016,7 +1028,7 @@ impl GlyphRasterizer for RunFont<'_> {
         }
         let mut glyph = self.fallback.rasterize_offset(ch, px, dx)?;
         if self.fixed_pitch && glyph.advance > 0. {
-            let cell = self.fallback.advance('0', px);
+            let cell = self.synthetic_cell_width(px);
             glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
             glyph.advance = cell;
         } else {
@@ -1040,6 +1052,7 @@ fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
             match c {
                 'i' => 4.,
                 'W' => 14.,
+                '0' => 10.25,
                 _ => 10.,
             }
         }
