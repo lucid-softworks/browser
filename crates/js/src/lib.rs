@@ -5795,6 +5795,29 @@ mod tests {
     }
 
     #[test]
+    fn computed_border_shorthands_match_their_longhands() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const el = document.body.appendChild(document.createElement('div'));
+                const cs = getComputedStyle(el);
+                el.style.cssText = 'border-bottom:2px solid black';
+                const one = [cs.borderBottom, cs.borderTop, cs.border].join('|');
+                el.style.cssText = 'border:1px dotted red';
+                [one, cs.getPropertyValue('border'), cs.borderStyle].join('|')
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("2px solid rgb(0, 0, 0)|0px none rgb(0, 0, 0)||1px dotted rgb(255, 0, 0)|dotted")
+        );
+    }
+
+    #[test]
     fn computed_style_get_property_value_font_size_in_px() {
         let (mut doc, body) = doc_with_body("");
         let p = doc.append_element(body, "p");
