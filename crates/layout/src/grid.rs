@@ -4981,7 +4981,20 @@ pub(crate) fn layout_grid(
         // Spanning items distribute their deficit again after the percentage
         // tracks have become definite. Keep the original container height.
         if !cyclic_rows.is_empty()
-            && placed_rows.iter().any(|&(start, span, _)| {
+            && placed_rows.iter().any(|&(start, span, idx)| {
+                // An auto-placed lane span contributes at every possible
+                // start during sizing, including across a percentage row.
+                if span > 1
+                    && row_lanes
+                    && placement_to_cell(
+                        style_of(&boxx.children[idx], styles).and_then(y_placement),
+                        row_tmpl.len(),
+                    )
+                    .0
+                    .is_none()
+                {
+                    return true;
+                }
                 let first = cyclic_rows.partition_point(|&(i, _, _)| i < start);
                 span > 1
                     && cyclic_rows
