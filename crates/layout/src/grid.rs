@@ -769,6 +769,13 @@ fn subgrid_column_sizes(
         if let Some(nested) = style
             .filter(|c| shares_grid_axis(c, c.writing_mode == style::WritingMode::HorizontalTb))
         {
+            // The nested subgrid itself contributes an empty item at
+            // every candidate lane before placement. Its descendants
+            // still contribute at their own positions within the span.
+            if any_lane {
+                auto.0 = auto.0.max(largest);
+                auto.1 = auto.1.max(largest);
+            }
             let reverse = reversed_axis(nested, true) != reversed_axis(s, true);
             let mut inherited = inherited_names(
                 &names,
@@ -954,6 +961,12 @@ fn subgrid_row_edges(
                 }
             }
             continue;
+        }
+        if s.grid_lanes && start.is_none() {
+            let largest = (0..count).map(extra).fold(0f32, f32::max);
+            for size in &mut sizes {
+                *size = size.max(largest);
+            }
         }
         let mut nested = subgrid_row_edges(child, item, span, gap, true, styles);
         if reversed_axis(item, false) != reversed_axis(s, false) {
