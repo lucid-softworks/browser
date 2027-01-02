@@ -3639,7 +3639,7 @@ pub(crate) fn layout_grid(
         || has_column_baselines && !row_lanes && !cs.width_min_content
         || implicit_flex
         || transferred_columns && !cs.grid_lanes && !cs.width_min_content)
-        && cs.display == style::Display::InlineGrid
+        && (cs.display == style::Display::InlineGrid || cs.float != style::Float::None)
         && cs.width.is_none()
         && cs.width_pct.is_none()
         && !subgrid[0]
