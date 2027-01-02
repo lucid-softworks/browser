@@ -902,6 +902,54 @@ pub(crate) fn vertical_atomic_metrics(
         let total = offset + extent;
         return Some((total, first?, total - last));
     }
+    // An inline replaced element contributes its margin box to the
+    // vertical line. A leading forced break adds a separate line strut.
+    let (leading, image) = match boxx.children.as_slice() {
+        [img] => (false, Some(img)),
+        [br, img] if matches!(br.content, BoxContent::LineBreak) => (true, Some(img)),
+        _ => (false, None),
+    };
+    if let Some(img) = image
+        .filter(|img| matches!(img.content, BoxContent::Image(_)) && !image_is_block(img, styles))
+    {
+        let m = img.dimensions.margin;
+        let width = intrinsic_width(img, styles, measurer) + m.left + m.right;
+        let family = cs.font_family.as_deref();
+        let line = cs
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(cs.font_size, family));
+        let sideways = cs
+            .extra_properties
+            .get("text-orientation")
+            .is_some_and(|v| v == "sideways");
+        let under = if sideways {
+            (line - cs.font_size) * 0.5 + cs.font_size * 0.2
+        } else {
+            line * 0.5
+        };
+        let distance = if img.style.vertical_align == style::VerticalAlign::Middle {
+            (width - measurer.x_height(cs.font_size, cs.font_weight, family)) * 0.5
+        } else if sideways {
+            under
+        } else {
+            width * 0.5
+        };
+        let extent = width.max(line);
+        let from_left = |x, w| {
+            if cs.writing_mode.block_reversed() {
+                w - x
+            } else {
+                x
+            }
+        };
+        let start = from_left(distance.max(under), extent);
+        let (size, first) = if leading {
+            (line + extent, from_left(under, line))
+        } else {
+            (extent, start)
+        };
+        return Some((size, first, extent - start));
+    }
     let atomic = |child: &LayoutBox| {
         if display_of(child, styles) != style::Display::InlineBlock {
             return None;
