@@ -2582,13 +2582,6 @@ pub(crate) fn layout_grid(
             shared_y,
         )
     };
-    let before_rows = prepend_implicit_tracks(
-        &mut explicit_rows,
-        &cs.grid_auto_rows,
-        items
-            .iter()
-            .filter_map(|&i| y_placement(style_of(&boxx.children[i], styles)?)),
-    );
     let flow = cs
         .extra_properties
         .get("grid-auto-flow")
@@ -2629,6 +2622,19 @@ pub(crate) fn layout_grid(
         } else {
             direction.starts_with("row") ^ vertical
         };
+    // Choose the lane direction from the explicit templates. Negative
+    // line numbers on the packing axis cannot create implicit tracks.
+    let before_rows = if cs.grid_lanes && !row_lanes {
+        0
+    } else {
+        prepend_implicit_tracks(
+            &mut explicit_rows,
+            &cs.grid_auto_rows,
+            items
+                .iter()
+                .filter_map(|&i| y_placement(style_of(&boxx.children[i], styles)?)),
+        )
+    };
     let track_reverse = cs.grid_lanes && direction.contains("track-reverse");
     let fill_reverse = cs.grid_lanes && direction.contains("fill-reverse");
     let num_rows = explicit_rows.len().max(1);

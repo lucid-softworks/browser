@@ -11226,6 +11226,33 @@ mod tests {
     }
 
     #[test]
+    fn grid_lanes_ignores_negative_lines_in_the_packing_axis() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-auto-columns:40px",
+        );
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "height:20px;grid-row:-8");
+        let second = doc.append_element(grid, "div");
+        set_attr(&mut doc, second, "style", "height:10px;grid-column:span 2");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(grid).height, 30.);
+        assert_eq!(rect(second).y, rect(first).y + 20.);
+        assert_eq!(rect(second).width, 80.);
+    }
+
+    #[test]
     fn grid_lanes_pack_items_into_the_shortest_row_with_gaps() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
