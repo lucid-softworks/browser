@@ -399,7 +399,10 @@ fn transferred_image_width(
         && (!child.style.independent_image_axes || child.style.auto_image_ratio.is_some())
         && ccs.width.is_none()
         && ccs.width_pct.is_none()
-        && item_alignment(ccs, cs, true) != "stretch"
+        // Automatic margins absorb free space before self alignment,
+        // so a stretched opposite axis still transfers its ratio.
+        && (item_alignment(ccs, cs, true) != "stretch"
+            || ccs.margin_auto[1] || ccs.margin_auto[3])
         && child.dimensions.content.height > 0.
     {
         let d = &child.dimensions;
