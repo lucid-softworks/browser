@@ -846,6 +846,9 @@ impl Session {
     ) -> (bool, dom::Document, Vec<String>) {
         let insert_text = insert_text.to_owned();
         let (out, doc, console) = self.run(move |ctx| {
+            if crate::host_context::focused_node() != Some(node_id) {
+                return Ok(Value::Bool(false));
+            }
             let id = dom::NodeId(node_id);
             let state = host_state(ctx);
             {

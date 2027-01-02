@@ -81,9 +81,12 @@ impl Engine {
 
     /// Returns the DOM node id of the currently focused control, if any.
     pub fn focused_node_id(&self) -> Option<usize> {
-        self.focused_node
-            .map(|n| n.0)
-            .or_else(|| self.js_context.focus_id())
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return None;
+        };
+        self.js_context
+            .focus_id()
+            .filter(|&id| id < doc.len() && doc.in_document(dom::NodeId(id)))
     }
 
     fn node_viewport_rect(&self, node_id: usize) -> Option<(i32, i32, u32, u32)> {
@@ -130,6 +133,7 @@ impl Engine {
             c.extend(console);
             self.layout_cache = None;
         }
+        self.sync_script_focus();
         changed
     }
 
@@ -414,6 +418,46 @@ mod tests {
                 assert_eq!(engine.cursor_at(center.0, center.1), CursorHint::Text);
             }
         }
+    }
+
+    #[test]
+    fn ime_follows_focus_changes_and_stops_after_blur() {
+        let path = std::env::temp_dir().join(format!("headless-focus-{}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<input id=a><input id=b>
+            <script>
+                const first = document.getElementById('a');
+                const second = document.getElementById('b');
+                first.oninput = () => second.focus();
+                second.oninput = () => second.blur();
+            </script>"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(path).unwrap();
+        let a = engine.console_eval("first.__node").parse().unwrap();
+        let b = engine.console_eval("second.__node").parse().unwrap();
+        engine.render();
+        assert!(engine.focus_text_field(a));
+        assert!(engine.replace_focused_tail(0, "one"));
+        assert_eq!(engine.focused_node_id(), Some(b));
+        assert!(
+            !engine
+                .session
+                .as_ref()
+                .unwrap()
+                .replace_input_tail(a, 0, "stale")
+                .0
+        );
+        assert!(engine.replace_focused_tail(0, "two"));
+        assert_eq!(engine.focused_node_id(), None);
+        assert!(!engine.replace_focused_tail(0, "blocked"));
+        assert_eq!(
+            engine.console_eval("[first.value, second.value].join()"),
+            "one,two"
+        );
     }
 
     #[test]
