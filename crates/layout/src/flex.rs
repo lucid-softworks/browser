@@ -1888,7 +1888,7 @@ pub(crate) fn measured_line_baseline(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> Option<f32> {
-    // A first baseline exported through a wrapper follows grid order.
+    // A first baseline exported through a wrapper follows grid or flex order.
     // Sorting its text by physical top would depend on item padding.
     if n == 1
         && matches!(
@@ -1896,11 +1896,20 @@ pub(crate) fn measured_line_baseline(
             style::Display::InlineBlock | style::Display::TableCell
         )
     {
-        if let [grid] = item.children.as_slice() {
-            if grid.grid_geometry.is_some() {
-                if let Some(y) = grid_baseline(grid, false, styles, line_baseline) {
+        if let [child] = item.children.as_slice() {
+            if child.grid_geometry.is_some() {
+                if let Some(y) = grid_baseline(child, false, styles, line_baseline) {
                     return Some(y);
                 }
+            } else if matches!(
+                display_of(child, styles),
+                style::Display::Flex | style::Display::InlineFlex
+            ) && !is_out_of_flow(child, styles)
+            {
+                return Some(
+                    child.dimensions.margin_box().y
+                        + flex_item_baseline(child, false, false, styles, line_baseline),
+                );
             }
         }
     }

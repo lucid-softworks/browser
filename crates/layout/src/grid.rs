@@ -5406,6 +5406,11 @@ pub(crate) fn layout_grid(
             // A single-track item can supply either baseline of its
             // track. A spanning item participates only at its aligned edge.
             let priority = |p: &Placed, last: bool| match resolved_align[p.idx] {
+                _ if style_of(&boxx.children[p.idx], styles)
+                    .is_some_and(|s| s.margin_auto[0] || s.margin_auto[2]) =>
+                {
+                    0
+                }
                 style::AlignSelf::Baseline if !last => 2,
                 style::AlignSelf::LastBaseline if last => 2,
                 style::AlignSelf::Baseline | style::AlignSelf::LastBaseline if p.row_span == 1 => 1,
