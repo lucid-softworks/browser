@@ -747,36 +747,49 @@ fn empty_viewbox(vb: &[f32]) -> bool {
     vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
 }
 
-/// The scale and offset that fit `content` into `space` under a `preserveAspectRatio` value.
-/// Default to xMidYMid meet.
-fn fit_aspect(aspect: &str, content: (f32, f32), space: (f32, f32)) -> ((f32, f32), (f32, f32)) {
-    let mut parts = aspect.split_ascii_whitespace();
-    let align = parts.next().unwrap_or("xMidYMid");
-    let (sx, sy) = (space.0 / content.0, space.1 / content.1);
-    if align == "none" {
-        return ((sx, sy), (0., 0.));
+/// Parse `preserveAspectRatio` into the share of free space before the content on each axis, or
+/// `None` to stretch, and whether to slice. An invalid part invalidates the whole value, which
+/// then means xMidYMid meet.
+fn parse_aspect(value: &str) -> (Option<(f32, f32)>, bool) {
+    const DEFAULT: (Option<(f32, f32)>, bool) = (Some((0.5, 0.5)), false);
+    let mut parts = value.split_ascii_whitespace();
+    let align = match parts.next() {
+        Some("none") => None,
+        Some("xMinYMin") => Some((0., 0.)),
+        Some("xMidYMin") => Some((0.5, 0.)),
+        Some("xMaxYMin") => Some((1., 0.)),
+        Some("xMinYMid") => Some((0., 0.5)),
+        Some("xMidYMid") => Some((0.5, 0.5)),
+        Some("xMaxYMid") => Some((1., 0.5)),
+        Some("xMinYMax") => Some((0., 1.)),
+        Some("xMidYMax") => Some((0.5, 1.)),
+        Some("xMaxYMax") => Some((1., 1.)),
+        _ => return DEFAULT,
+    };
+    let slice = match parts.next() {
+        None | Some("meet") => false,
+        Some("slice") => true,
+        _ => return DEFAULT,
+    };
+    if parts.next().is_some() {
+        return DEFAULT;
     }
-    let scale = if parts.next() == Some("slice") {
-        sx.max(sy)
-    } else {
-        sx.min(sy)
+    (align, slice)
+}
+
+/// The scale and offset that fit `content` into `space` under a `preserveAspectRatio` value.
+fn fit_aspect(aspect: &str, content: (f32, f32), space: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+    let (sx, sy) = (space.0 / content.0, space.1 / content.1);
+    let (align, slice) = parse_aspect(aspect);
+    let Some((x, y)) = align else {
+        return ((sx, sy), (0., 0.));
     };
-    let offset = |free: f32, min: &str, max: &str| {
-        if align.contains(min) {
-            0.
-        } else if align.contains(max) {
-            free
-        } else {
-            free / 2.
-        }
-    };
-    (
-        (scale, scale),
-        (
-            offset(space.0 - scale * content.0, "xMin", "xMax"),
-            offset(space.1 - scale * content.1, "YMin", "YMax"),
-        ),
-    )
+    let scale = if slice { sx.max(sy) } else { sx.min(sy) };
+    let offset = (
+        (space.0 - scale * content.0) * x,
+        (space.1 - scale * content.1) * y,
+    );
+    ((scale, scale), offset)
 }
 
 /// Map user space to the viewport and return the reference size for
@@ -2765,6 +2778,27 @@ mod tests {
         assert_eq!(at("xMaxYMid slice", 38, 18), red);
         assert_eq!(at("none", 1, 1), green);
         assert_eq!(at("none", 38, 18), red);
+        // One invalid part invalidates the whole value.
+        for invalid in [
+            "xMaxBogus slice",
+            "xMaxYMid bogus",
+            "xMaxYMid slice x",
+            "xmaxymid",
+        ] {
+            assert_eq!(at(invalid, 5, 10), clear, "{invalid}");
+            assert_eq!(at(invalid, 15, 10), green, "{invalid}");
+        }
+
+        // A green top half, sliced to twice the height of the viewport.
+        let at = |aspect: &str, y| {
+            let html = format!(
+                r#"<svg viewBox="0 0 10 10" preserveAspectRatio="{aspect}"><rect width="10" height="5" fill="lime"/><rect y="5" width="10" height="5" fill="red"/></svg>"#
+            );
+            px(&render(&html, 40, 20), 20, y)
+        };
+        assert_eq!([2, 18].map(|y| at("xMidYMin slice", y)), [green, green]);
+        assert_eq!([2, 18].map(|y| at("xMidYMid slice", y)), [green, red]);
+        assert_eq!([2, 18].map(|y| at("xMidYMax slice", y)), [red, red]);
     }
 
     #[test]
