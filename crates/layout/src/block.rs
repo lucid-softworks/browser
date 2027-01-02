@@ -975,6 +975,7 @@ fn layout_block_beside_floats(
                         styles,
                         measurer,
                         definite_content_h.is_none(),
+                        explicit_w.is_some(),
                     )
                 } else if any_block {
                     layout_block_children_with_floats(
@@ -1620,9 +1621,18 @@ fn layout_height_clamp(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     auto_height: bool,
+    assigned_width: bool,
 ) -> f32 {
     let original = boxx.children.clone();
-    let height = layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+    let height = layout_block_children_with_floats(
+        boxx,
+        ctx,
+        styles,
+        measurer,
+        None,
+        auto_height,
+        assigned_width,
+    );
     let last = boxx.children.iter().rev().find(|child| {
         !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
     });
@@ -1643,7 +1653,15 @@ fn layout_height_clamp(
         boxx.children = original;
         boxx.clamp_lines = 0;
         boxx.was_clamped = false;
-        return layout_block_children_with_floats(boxx, ctx, styles, measurer, None, auto_height);
+        return layout_block_children_with_floats(
+            boxx,
+            ctx,
+            styles,
+            measurer,
+            None,
+            auto_height,
+            assigned_width,
+        );
     }
     height
 }
