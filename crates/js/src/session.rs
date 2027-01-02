@@ -840,20 +840,23 @@ impl Session {
         })
     }
 
-    /// Returns whether `node_id` is currently an attached, enabled `<input type="file">` in the
-    /// live JS document.
-    pub fn is_active_file_input(&self, node_id: usize) -> bool {
+    /// Check the live control and its selection limit before opening host files.
+    pub fn can_set_input_files(&self, node_id: usize, count: usize) -> bool {
         let (out, _, _) = self.run(move |ctx| {
             let state = host_state(ctx);
             let doc = state.doc.borrow();
-            Ok(Value::Bool(is_live_file_input(&doc, dom::NodeId(node_id))))
+            Ok(Value::Bool(accepts_file_selection(
+                &doc,
+                dom::NodeId(node_id),
+                count,
+            )))
         });
         out.value.as_deref() == Some("true")
     }
 
     /// Populates `<input type="file">` (`node_id`) with selected files `(name, mime, bytes)`,
     /// updates its `files` `FileList` and `value`, and fires bubbling `input` and `change` events.
-    /// Rejects detached, disabled, or non-file inputs.
+    /// Rechecks the live input and selection limit at commit, after host file I/O.
     pub fn set_input_files(
         &self,
         node_id: usize,
@@ -861,14 +864,15 @@ impl Session {
     ) -> (bool, dom::Document, Vec<String>) {
         let (out, doc, console) = self.run(move |ctx| {
             let id = dom::NodeId(node_id);
-            let mut selected = Vec::with_capacity(files.len());
+            let count = files.len();
+            let mut selected = Vec::with_capacity(count);
             for (name, mime, bytes) in files {
                 selected.push(environment::blob::native_file(ctx, name, mime, &bytes)?);
             }
             let arr = ctx.make_array(selected);
             let list = collections::files::file_list(ctx, arr)?;
             let state = host_state(ctx);
-            if !is_live_file_input(&state.doc.borrow(), id) {
+            if !accepts_file_selection(&state.doc.borrow(), id, count) {
                 return Ok(Value::Bool(false));
             }
             collections::files::store(ctx, id, &list);
@@ -892,7 +896,7 @@ impl Session {
     }
 
     /// Trusted Rust-native credential autofill: validates that every target node is still attached,
-    /// enabled, belongs to `form_root_id`, and retains its expected credential input kind before
+    /// editable, belongs to `form_root_id`, and retains its expected credential input kind before
     /// writing values and firing `input` + `change` events.
     pub fn fill_input_values(
         &self,
@@ -1881,8 +1885,7 @@ pub(crate) fn session_thread_main(
     drop(engine);
 }
 
-/// Returns whether `id` is an attached, enabled `<input type="file">` in `doc`.
-fn is_live_file_input(doc: &dom::Document, id: dom::NodeId) -> bool {
+fn accepts_file_selection(doc: &dom::Document, id: dom::NodeId, count: usize) -> bool {
     if id.0 >= doc.len()
         || !doc.in_document(id)
         || doc.control_disabled(id)
@@ -1894,6 +1897,7 @@ fn is_live_file_input(doc: &dom::Document, id: dom::NodeId) -> bool {
         &doc.get(id).data,
         dom::NodeData::Element(el)
             if el.tag.eq_ignore_ascii_case("input")
+                && (count <= 1 || el.attrs.contains_key("multiple"))
                 && el
                     .attrs
                     .get("type")
@@ -1956,7 +1960,10 @@ impl CredFieldInfo {
     }
 }
 fn classify_cred_input_kind(el: &dom::ElementData) -> Option<&'static str> {
-    if !el.tag.eq_ignore_ascii_case("input") || el.attrs.contains_key("disabled") {
+    if !el.tag.eq_ignore_ascii_case("input")
+        || el.attrs.contains_key("disabled")
+        || el.attrs.contains_key("readonly")
+    {
         return None;
     }
     let ty = el

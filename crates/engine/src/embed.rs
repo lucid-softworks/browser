@@ -141,8 +141,8 @@ impl Engine {
 
     /// Completes the pending single-use [`FileChooserRequest`] identified by `request_id` with
     /// files read from `paths`, or cancels and consumes it when `paths` is `None`.
-    /// Rejects stale, duplicate, cross-navigation, detached, or disabled inputs before reading any
-    /// file bytes from disk.
+    /// Rejects stale requests, inactive controls and selections exceeding the live input's
+    /// file count limit before reading any bytes from disk.
     pub fn complete_file_chooser(&mut self, request_id: u64, paths: Option<&[PathBuf]>) -> bool {
         const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
         let _host = self.js_context.enter();
@@ -165,7 +165,7 @@ impl Engine {
             return false;
         };
         // Re-check against the live JS document before opening or reading any host files.
-        if !session.is_active_file_input(pending.node_id) {
+        if !session.can_set_input_files(pending.node_id, paths.len()) {
             return false;
         }
         let mut files = Vec::with_capacity(paths.len());
@@ -630,6 +630,115 @@ mod tests {
             "dummy"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn readonly_password_rejects_the_entire_fill_without_events() {
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url("about:blank"), 0);
+        engine.console_eval(
+            r#"document.body.innerHTML = '<form><input id="user" value="original"><input id="pass" type="password" value="locked"></form>';
+               window.fillEvents = [];
+               for (const type of ['input', 'change']) {
+                   document.addEventListener(type, e => fillEvents.push(e.target.id + ':' + type));
+               }"#,
+        );
+        engine.render();
+        let user = engine
+            .console_eval("document.getElementById('user').__node")
+            .parse()
+            .unwrap();
+        let pass = engine
+            .console_eval("document.getElementById('pass').__node")
+            .parse()
+            .unwrap();
+        assert!(engine.focus_text_field(user));
+        let form = engine.cred_form_for_focused().unwrap();
+        let pairs = [(user, "alice".into()), (pass, "new-password".into())];
+
+        engine.console_eval("document.getElementById('pass').setAttribute('readonly', '')");
+        assert!(!engine.fill_credentials(&form, &pairs));
+        assert_eq!(
+            engine.console_eval("document.getElementById('user').value"),
+            "original"
+        );
+        assert_eq!(
+            engine.console_eval("document.getElementById('pass').value"),
+            "locked"
+        );
+        assert_eq!(engine.console_eval("fillEvents.length"), "0");
+        assert!(engine.cred_form_for_focused().is_none());
+
+        engine.console_eval("document.getElementById('pass').removeAttribute('readonly')");
+        assert!(engine.cred_form_for_focused().is_some());
+        assert!(engine.fill_credentials(&form, &pairs));
+        assert_eq!(
+            engine.console_eval("fillEvents.join(',')"),
+            "user:input,user:change,pass:input,pass:change"
+        );
+    }
+
+    #[test]
+    fn file_chooser_rechecks_multiple_before_replacing_a_selection() {
+        let mut engine = Engine::new();
+        engine.set_viewport(320, 200, 1.0);
+        assert_eq!(engine.load_url("about:blank"), 0);
+        engine.console_eval(
+            r#"document.body.innerHTML = '<input id="upload" type="file" multiple style="width:150px;height:40px">';
+               window.field = document.getElementById('upload');
+               window.fileEvents = [];
+               for (const type of ['input', 'change']) {
+                   field.addEventListener(type, () => fileEvents.push(type));
+               }"#,
+        );
+        let id = engine.console_eval("field.__node").parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.set_file_chooser_handler(Some(Arc::new(move |req| tx.send(req).unwrap())));
+        let open = |engine: &mut Engine| {
+            engine.render();
+            let (x, y, w, h) = engine.node_viewport_rect(id).unwrap();
+            assert!(engine.dispatch_click(x as f32 + w as f32 / 2., y as f32 + h as f32 / 2.));
+            let request = rx.try_recv().unwrap();
+            assert!(request.multiple);
+            request.id
+        };
+        let paths = ["first", "second"].map(|name| {
+            let path =
+                std::env::temp_dir().join(format!("chooser_{name}_{}.txt", std::process::id()));
+            std::fs::write(&path, name).unwrap();
+            path
+        });
+        let first = open(&mut engine);
+        assert!(engine.complete_file_chooser(first, Some(&paths[..1])));
+        engine.console_eval("window.originalSelection = field.files");
+        let pending = open(&mut engine);
+        engine.console_eval("field.removeAttribute('multiple')");
+        assert!(!engine.complete_file_chooser(pending, Some(&paths)));
+        assert!(!engine.complete_file_chooser(pending, Some(&paths[..1])));
+
+        // A change during file I/O must also be caught at the session commit.
+        let session = engine.session.as_ref().unwrap();
+        assert!(session.can_set_input_files(id, 1));
+        assert!(!session.can_set_input_files(id, 2));
+        let files = ["first", "second"].map(|name| (name.into(), "text/plain".into(), vec![]));
+        assert!(!session.set_input_files(id, files.into()).0);
+        assert_eq!(
+            engine.console_eval("field.files === originalSelection && field.files.length === 1"),
+            "true"
+        );
+        assert_eq!(engine.console_eval("fileEvents.join(',')"), "input,change");
+
+        engine.console_eval("field.setAttribute('multiple', '')");
+        let next = open(&mut engine);
+        assert!(engine.complete_file_chooser(next, Some(&paths)));
+        assert_eq!(engine.console_eval("field.files.length"), "2");
+        assert_eq!(
+            engine.console_eval("fileEvents.join(',')"),
+            "input,change,input,change"
+        );
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
