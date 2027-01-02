@@ -130,6 +130,8 @@ struct PaintState {
     stroke_url: Option<String>,
     stroke_width: f32,
     stroke_style: StrokeStyle,
+    /// The author's own measure of the current shape, which dashes are relative to.
+    path_length: Option<f32>,
     fill_opacity: f32,
     stroke_opacity: f32,
     /// Group/element `opacity` accumulates multiplicatively down the tree.
@@ -157,6 +159,7 @@ impl Default for PaintState {
             stroke_url: None,
             stroke_width: 1.0,
             stroke_style: StrokeStyle::default(),
+            path_length: None,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             opacity: 1.0,
@@ -351,11 +354,19 @@ fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32)
     }
 }
 
-/// A stroke in device space. `scale` maps user units to device pixels.
+fn line_length(pts: &[(f32, f32)], closed: bool) -> f32 {
+    let close = closed.then(|| pts.first()).flatten();
+    pts.iter()
+        .zip(pts.iter().skip(1).chain(close))
+        .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
+        .sum()
+}
+
+/// A stroke in device space. `dash_scale` maps dash lengths to device pixels.
 struct Stroker<'a> {
     style: &'a StrokeStyle,
     half_width: f32,
-    scale: f32,
+    dash_scale: f32,
 }
 
 impl Stroker<'_> {
@@ -375,19 +386,25 @@ impl Stroker<'_> {
 
     /// Cut a line into its visible dashes. One that covers a whole closed line stays closed.
     fn dashes(&self, pts: &[(f32, f32)], closed: bool) -> Vec<(Vec<(f32, f32)>, bool)> {
-        let lengths: Vec<f32> = self.style.dashes.iter().map(|v| v * self.scale).collect();
+        let lengths: Vec<f32> = self
+            .style
+            .dashes
+            .iter()
+            .map(|v| v * self.dash_scale)
+            .collect();
         let period: f32 = lengths.iter().sum();
         let close = closed.then(|| pts.first()).flatten();
         let line = || pts.iter().chain(close).copied();
-        let total: f32 = line()
-            .zip(line().skip(1))
-            .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
-            .sum();
+        let total = line_length(pts, closed);
         // Dashes shorter than a fraction of a pixel look solid. Do not cut millions of them.
-        if !(total / period).is_finite() || total / period * lengths.len() as f32 > 100_000. {
+        // An author length of zero stretches them to infinity.
+        if !(total / period).is_finite()
+            || !period.is_finite()
+            || total / period * lengths.len() as f32 > 100_000.
+        {
             return vec![(pts.to_vec(), closed)];
         }
-        let mut left = (self.style.dash_offset * self.scale).rem_euclid(period);
+        let mut left = (self.style.dash_offset * self.dash_scale).rem_euclid(period);
         let mut index = 0;
         // A zero-length dash at the start is still a dot.
         while left > lengths[index] || left > 0. && left == lengths[index] {
@@ -689,6 +706,9 @@ fn apply_paint(
         }
     }
     st.stroke_style.apply(|name| prop(el, name, &style));
+    st.path_length = attr(el, "pathLength")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| *v >= 0.);
     if let Some(v) = prop(el, "fill-opacity", &style) {
         if let Ok(o) = v.trim().parse::<f32>() {
             st.fill_opacity = o.clamp(0.0, 1.0);
@@ -2396,33 +2416,40 @@ fn paint_shape(
     } else if let Some(col) = state.fill_color() {
         fill_subpaths(surf, subpaths, col, state.evenodd);
     }
-    if state.stroke_width <= 0. {
+    let stroke_color = state.stroke_color().filter(|c| c.a != 0);
+    if state.stroke_width <= 0. || stroke.is_none() && stroke_color.is_none() {
         return;
     }
     let scale = m.mean_scale();
     let stroker = Stroker {
         style: &state.stroke_style,
         half_width: (state.stroke_width * scale).max(0.1) / 2.,
-        scale,
+        dash_scale: state.path_length.map_or(scale, |authored| {
+            let lengths = subpaths
+                .iter()
+                .enumerate()
+                .map(|(i, sp)| line_length(sp, closed.get(i) == Some(&true)));
+            lengths.sum::<f32>() / authored
+        }),
     };
+    // Fill all subpaths at once, so that a translucent stroke does not darken where they cross.
     let outlines = subpaths
         .iter()
         .enumerate()
-        .map(|(i, sp)| stroker.outline(sp, closed.get(i).copied().unwrap_or(false)));
+        .flat_map(|(i, sp)| stroker.outline(sp, closed.get(i).copied().unwrap_or(false)))
+        .collect::<Vec<_>>();
     if let Some(g) = stroke {
         fill_subpaths_gradient(
             surf,
-            &outlines.flatten().collect::<Vec<_>>(),
+            &outlines,
             subpaths,
             &g,
             m,
             false,
             state.stroke_opacity * state.opacity,
         );
-    } else if let Some(col) = state.stroke_color().filter(|c| c.a != 0) {
-        for outline in outlines {
-            fill_subpaths(surf, &outline, col, false);
-        }
+    } else if let Some(col) = stroke_color {
+        fill_subpaths(surf, &outlines, col, false);
     }
 }
 
@@ -2574,7 +2601,7 @@ mod tests {
         let stroker = Stroker {
             style: &StrokeStyle::default(),
             half_width: width / 2.,
-            scale: 1.,
+            dash_scale: 1.,
         };
         fill_subpaths(surf, &stroker.outline(pts, closed), color, false);
     }
@@ -2668,6 +2695,12 @@ mod tests {
             row(r#"stroke-dasharray="20,10""#),
             [true, true, false, true, true]
         );
+        // `pathLength` restates the 100 units of the line as 10.
+        assert_eq!(
+            row(r#"stroke-dasharray="1" pathLength="10""#),
+            [true, false, true, false, true]
+        );
+        assert_eq!(row(r#"stroke-dasharray="1" pathLength="0""#), solid);
         for list in ["none", "0", "5 -5", "a"] {
             assert_eq!(
                 row(&format!(r#"stroke-dasharray="{list}""#)),
@@ -2675,6 +2708,39 @@ mod tests {
                 "{list}"
             );
         }
+    }
+
+    #[test]
+    fn path_length_calibrates_dashes() {
+        // 50 of the 100 units are ink, and 50 are clear.
+        let image = render(
+            r#"<svg width="100" height="10"><path d="M0 5H100" stroke="red" stroke-width="10" stroke-dasharray="5 5" pathLength="10"/></svg>"#,
+            200,
+            20,
+        );
+        for (x, inked) in [
+            (2, true),
+            (50, true),
+            (97, true),
+            (103, false),
+            (150, false),
+            (197, false),
+        ] {
+            assert_eq!(px(&image, x, 10).3 != 0, inked, "{x}");
+        }
+    }
+
+    #[test]
+    fn crossing_subpaths_blend_a_translucent_stroke_once() {
+        let image = render(
+            r#"<svg width="200" height="200"><path d="M0 100H200M100 0V200" stroke="red" stroke-width="20" stroke-opacity=".5"/></svg>"#,
+            200,
+            200,
+        );
+        let arm = px(&image, 30, 100);
+        assert!((127..=128).contains(&arm.3), "{arm:?}");
+        assert_eq!(px(&image, 100, 30), arm);
+        assert_eq!(px(&image, 100, 100), arm);
     }
 
     #[test]
