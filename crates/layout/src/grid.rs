@@ -4164,6 +4164,20 @@ pub(crate) fn layout_grid(
             let constrained_width = cw != child.dimensions.content.width
                 && (ccs.max_width.is_some() || ccs.min_width.is_some());
             child.dimensions.content.width = cw;
+            // A percentage block size without a definite row basis
+            // behaves as auto when transferring a preferred ratio.
+            let auto_height = ccs.height.is_none()
+                && (ccs.height_pct.is_none()
+                    || container_h.is_none()
+                    || (!column_lanes
+                        && row_tmpl.get(p.row).is_some_and(|t| {
+                            matches!(
+                                t,
+                                style::TrackSize::Auto
+                                    | style::TrackSize::MinContent
+                                    | style::TrackSize::MaxContent
+                            )
+                        })));
             let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
                 // A percentage width was indefinite when the image was built.
                 // Transfer the resolved cell width before sizing the row, so the
@@ -4177,8 +4191,7 @@ pub(crate) fn layout_grid(
                             && (ccs.width_pct.is_some()
                                 || constrained_width
                                 || item_alignment(&ccs, &cs, true) == "stretch")
-                            && ccs.height.is_none()
-                            && ccs.height_pct.is_none()
+                            && auto_height
                     })
                 {
                     let height = if ccs.aspect_ratio_auto {
@@ -4202,18 +4215,7 @@ pub(crate) fn layout_grid(
                 // in the auto row before any descendants or images have loaded.
                 // A cyclic percentage height behaves as auto while its
                 // intrinsic row is sized, then resolves against the final row.
-                let preferred = if ccs.height.is_none()
-                    && (ccs.height_pct.is_none()
-                        || container_h.is_none()
-                        || (!column_lanes
-                            && row_tmpl.get(p.row).is_some_and(|t| {
-                                matches!(
-                                    t,
-                                    style::TrackSize::Auto
-                                        | style::TrackSize::MinContent
-                                        | style::TrackSize::MaxContent
-                                )
-                            }))) {
+                let preferred = if auto_height {
                     ratio_content_height(
                         &ccs,
                         cw,
