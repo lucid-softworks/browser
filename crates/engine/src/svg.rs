@@ -2211,6 +2211,9 @@ fn fill_subpaths_gradient(
     let Some(device_to_gradient) = m.then(units).then(grad.transform).invert() else {
         return;
     };
+    // A linear ramp straight down the surface has one color per row.
+    let uniform_rows = matches!(grad.kind, GradKind::Linear { x1, y1, x2, y2 }
+        if device_to_gradient.a * (x2 - x1) == 0. && device_to_gradient.b * (y2 - y1) == 0.);
 
     let y0 = miny.floor().max(0.0) as i32;
     let y1 = (maxy.ceil() as i32).min(surf.h as i32);
@@ -2254,7 +2257,7 @@ fn fill_subpaths_gradient(
             let xb = xs[i + 1].0;
             let xstart = (xa - 0.5).ceil().max(0.0) as i32;
             let xend = ((xb - 0.5).ceil() as i32).min(surf.w as i32);
-            for x in xstart..xend {
+            let color_at = |x: i32| {
                 let (gx, gy) = device_to_gradient.apply(x as f32 + 0.5, py);
                 let t = match grad.kind {
                     GradKind::Linear { x1, y1, x2, y2 } => {
@@ -2274,8 +2277,11 @@ fn fill_subpaths_gradient(
                         }
                     }
                 };
-                let col = apply_alpha(gradient_color_at(&grad.stops, t), extra_alpha);
-                surf.blend(x, y, col);
+                apply_alpha(gradient_color_at(&grad.stops, t), extra_alpha)
+            };
+            let row_color = (uniform_rows && xstart < xend).then(|| color_at(xstart));
+            for x in xstart..xend {
+                surf.blend(x, y, row_color.unwrap_or_else(|| color_at(x)));
             }
         }
     }
@@ -3583,6 +3589,23 @@ mod tests {
         assert!(px(&img, 34, 20).2 > 180);
         assert_eq!(px(&img, 20, 20).3, 0);
         assert!(px(&img, 36, 2).2 > 180);
+    }
+
+    #[test]
+    fn vertical_gradient_varies_along_a_row_only_when_skewed() {
+        let draw = |transform: &str| {
+            let svg = format!(
+                r##"<svg width="200" height="200"><linearGradient id="g" x1="0" y1="0" x2="0" y2="1" gradientTransform="{transform}"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="200" height="200" fill="url(#g)"/></svg>"##
+            );
+            render(&svg, 200, 200)
+        };
+        let straight = draw("");
+        assert!(px(&straight, 0, 5).0 > 240 && px(&straight, 0, 195).2 > 240);
+        for y in [5, 100, 195] {
+            assert_eq!(px(&straight, 0, y), px(&straight, 199, y));
+        }
+        let skewed = draw("skewY(30)");
+        assert!(px(&skewed, 0, 100).0.abs_diff(px(&skewed, 199, 100).0) > 50);
     }
 
     #[test]
