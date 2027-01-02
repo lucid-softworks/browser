@@ -2062,12 +2062,31 @@ pub(crate) fn layout_grid(
             items
                 .iter()
                 .map(|&i| {
-                    repeat_contribution(
-                        i,
-                        vertical,
-                        crate::flex::intrinsic_cross_height(&boxx.children[i], styles, measurer),
-                        cs.row_gap,
-                    )
+                    let item = &boxx.children[i];
+                    let height = if cs.grid_lanes
+                        && !vertical
+                        && explicit_height(item, styles).is_none()
+                        && explicit_width(item, styles).is_some()
+                        && item
+                            .children
+                            .iter()
+                            .any(|c| matches!(c.content, BoxContent::Text(_)))
+                    {
+                        // A definite packing-axis width wraps text before
+                        // it contributes to the row repetition count.
+                        let mut probe = item.clone();
+                        let d = &item.dimensions;
+                        probe.dimensions.content.width = (intrinsic_width(item, styles, measurer)
+                            - d.border.left
+                            - d.border.right
+                            - d.padding.left
+                            - d.padding.right)
+                            .max(0.);
+                        layout_flex_item_contents(&mut probe, ctx, styles, measurer)
+                    } else {
+                        crate::flex::intrinsic_cross_height(item, styles, measurer)
+                    };
+                    repeat_contribution(i, vertical, height, cs.row_gap)
                 })
                 .fold(0., f32::max)
         },
@@ -4502,12 +4521,25 @@ pub(crate) fn layout_grid(
     // A replaced item's percentage height may only have acquired
     // a basis after row sizing. Use the updated packed extent for the
     // intrinsic inline size as well as for subsequent item positions.
-    if transferred_lane_width
+    if (transferred_lane_width
+        || (row_lanes
+            && cs.grid_patterns[1]
+                .as_ref()
+                .is_some_and(|p| p.repeat.is_some())))
         && (cs.width_min_content || cs.width_max_content)
         && !cs.contain_width
         && !subgrid[0]
     {
-        content.width = clamp_width(boxx, lane_width, content.width, styles);
+        // The containing block has already supplied the percentage
+        // maximum. Applying it to the resulting width would scale twice.
+        content.width = if cs
+            .max_width
+            .is_some_and(|v| !matches!(v, style::SizeConstraint::Px(_)))
+        {
+            lane_width.min(content.width)
+        } else {
+            clamp_width(boxx, lane_width, content.width, styles)
+        };
         boxx.dimensions.content.width = content.width;
     }
 

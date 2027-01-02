@@ -598,7 +598,9 @@ fn layout_block_beside_floats(
         )
     });
     let tentative_width = if let Some(cs) = shrink {
-        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h.max(repeat_min_h));
+        // A preferred ratio transfers the minimum itself before
+        // auto-repeat rounds the number of tracks to an integer.
+        let transferred = cs.aspect_ratio.map_or(0., |r| r * min_h);
         tentative_width
             .max(crate::grid::intrinsic_repeat_extent(
                 cs,
