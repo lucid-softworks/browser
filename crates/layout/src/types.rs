@@ -93,6 +93,8 @@ pub struct GridGeometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageFit {
+    Natural,
+    ScaleDown,
     Cover,
     Contain,
 }
@@ -194,7 +196,12 @@ pub struct PaintStyle {
     pub clips_overflow: bool,
     /// Non-scrollable overflow:clip can apply to just one physical axis.
     pub clip_axes: [bool; 2],
-    pub text_ellipsis: bool,
+    /// Horizontal and vertical overflow measured before reserving tracks.
+    pub auto_scrollbar: [bool; 2],
+    /// Physical track thickness. Negative values indicate top/left.
+    pub scroll_tracks: [i8; 2],
+    pub ellipsis_rtl: bool,
+    pub text_ellipsis: Option<std::sync::Arc<str>>,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
     /// Only vertical (not sideways) lines can mix upright and rotated glyphs.
@@ -220,10 +227,20 @@ pub enum BackgroundBox {
     Content,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverflowClipMargin {
+    Content(f32),
+    Padding(f32),
+    Border(f32),
+}
+
 /// Gradient / box-shadow / transform paint data, kept behind an `Option<Box<…>>` on [`PaintStyle`]
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaintExtras {
+    /// ::first-line foreground for an end marker painted on this text run.
+    pub overflow_marker_color: Option<style::Rgba>,
+    pub overflow_clip_margin: Option<OverflowClipMargin>,
     /// Caption extents at the top and bottom of a table wrapper. The grid
     /// paints its own border and background inside these extents.
     pub table_captions: Option<(f32, f32)>,
@@ -234,6 +251,7 @@ pub struct PaintExtras {
     /// The winning grid strokes at the four cell corners, clockwise from top left.
     pub collapsed_corners: Option<[style::Rgba; 4]>,
     /// Horizontal scroll range and current offset, in layout pixels.
+    pub scrollbar_colors: Option<[style::Rgba; 2]>,
     pub horizontal_scroll: Option<(f32, f32)>,
     /// Scroll owner for a separate, clipped foreground paint fragment.
     pub scroll_owner: Option<dom::NodeId>,
@@ -334,7 +352,10 @@ impl Default for PaintStyle {
             display_block: false,
             clips_overflow: false,
             clip_axes: [false; 2],
-            text_ellipsis: false,
+            auto_scrollbar: [false; 2],
+            scroll_tracks: [0; 2],
+            ellipsis_rtl: false,
+            text_ellipsis: None,
             kerning: true,
             letter_spacing: 0.0,
             text_orientation: None,
@@ -466,6 +487,7 @@ pub struct LayoutBox {
     pub(crate) stacked_item: bool,
     pub(crate) empty_anchor: bool,
     /// Foreground inherited when this box owns an ancestor's first line.
+    pub(crate) first_line_font: Option<std::sync::Arc<style::FirstLineFont>>,
     pub(crate) first_line_color: Option<style::Rgba>,
     pub(crate) first_line_background: Option<style::Rgba>,
     /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
@@ -475,6 +497,12 @@ pub struct LayoutBox {
     /// End of the final horizontal line, relative to the content box.
     /// Positioned siblings need the line origin before vertical alignment.
     pub(crate) last_line_end: Option<(f32, f32)>,
+    /// Line boxes contributed to a surrounding clamp scope, excluding
+    /// nested formatting contexts, and whether content was discarded.
+    pub(crate) clamp_lines: u32,
+    /// Actual fragment count and inline stride of a multicolumn box.
+    pub(crate) column_geometry: Option<(usize, f32)>,
+    pub(crate) was_clamped: bool,
     /// Baseline of the last middle-aligned line relative to the content top.
     /// Its children may all be atomic, leaving no text leaf to measure.
     pub(crate) middle_baseline: Option<f32>,
@@ -545,6 +573,10 @@ pub enum BoxOrigin {
     Before(dom::NodeId),
     After(dom::NodeId),
     Marker(dom::NodeId),
+    ScrollButton(dom::NodeId, usize),
+    ScrollMarkerGroup(dom::NodeId),
+    ScrollMarker(dom::NodeId, bool),
+    ColumnMarker(dom::NodeId, usize, bool),
     BeforeImage(dom::NodeId, usize),
     AfterImage(dom::NodeId, usize),
 }
@@ -558,11 +590,52 @@ pub enum GlyphRotation {
 }
 
 impl LayoutBox {
+    /// Clip descendants against the specified visual box. The second result is
+    /// the inset from the border edge, used to adjust each corner radius.
+    pub fn overflow_clip_geometry(&self) -> (Rect, Edges) {
+        let d = &self.dimensions;
+        let Some(margin) = self
+            .style
+            .extras
+            .as_deref()
+            .and_then(|e| e.overflow_clip_margin)
+        else {
+            return (d.padding_box(), d.border);
+        };
+        let (base, offset) = match margin {
+            OverflowClipMargin::Content(px) => (d.content, px),
+            OverflowClipMargin::Padding(px) => (d.padding_box(), px),
+            OverflowClipMargin::Border(px) => (d.border_box(), px),
+        };
+        let clip = Rect {
+            x: base.x - offset,
+            y: base.y - offset,
+            width: (base.width + 2. * offset).max(0.),
+            height: (base.height + 2. * offset).max(0.),
+        };
+        let border = d.border_box();
+        let inset = Edges {
+            left: clip.x - border.x,
+            top: clip.y - border.y,
+            right: border.x + border.width - clip.x - clip.width,
+            bottom: border.y + border.height - clip.y - clip.height,
+        };
+        (clip, inset)
+    }
+
     /// Text inside a pointer-transparent span can still hit the enclosing
     /// inline. Split block margins are handled separately by HitRegions.
     pub fn pointer_node(&self) -> Option<dom::NodeId> {
         if self.style.accepts_pointer_events() {
-            self.node
+            match self.generated_pseudo {
+                Some(
+                    BoxOrigin::ScrollButton(id, _)
+                    | BoxOrigin::ColumnMarker(id, ..)
+                    | BoxOrigin::ScrollMarker(id, _)
+                    | BoxOrigin::ScrollMarkerGroup(id),
+                ) => Some(id),
+                _ => self.node,
+            }
         } else if matches!(self.content, BoxContent::Text(_)) {
             self.split_inline_parent
         } else {
@@ -608,10 +681,14 @@ impl LayoutBox {
             stacked_item: false,
             empty_anchor: false,
             first_line_color: None,
+            first_line_font: None,
             first_line_background: None,
             trailing_space: false,
             ends_with_break: false,
             last_line_end: None,
+            clamp_lines: 0,
+            column_geometry: None,
+            was_clamped: false,
             middle_baseline: None,
             inline_font_box: None,
             sticky_travel: 0.,

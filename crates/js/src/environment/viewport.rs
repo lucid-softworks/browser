@@ -339,6 +339,8 @@ pub(super) fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     } else {
         (first.clone(), arg(args, 1).clone())
     };
+    let state = host_state(ctx);
+    let mut offset_xy = (state.viewport_scroll_x.get(), state.viewport_scroll_y.get());
     for (horizontal, value) in [(true, x), (false, y)] {
         if matches!(value, Undefined) {
             continue;
@@ -387,12 +389,15 @@ pub(super) fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
                 target.min(range)
             };
             state.viewport_scroll_x.set(target);
+            offset_xy.0 = target;
             crate::set_pending_scroll_x(target);
         } else {
-            host_state(ctx).viewport_scroll_y.set(target);
+            state.viewport_scroll_y.set(target);
+            offset_xy.1 = target;
             set_pending_scroll(target);
         }
     }
+    super::scroll::viewport_markers(ctx, offset_xy);
     Ok(Undefined)
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {

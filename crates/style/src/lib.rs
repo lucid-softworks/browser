@@ -36,11 +36,13 @@ mod gradient;
 pub use gradient::serialize_gradient;
 mod animations;
 mod lengths;
+pub mod line_clamp;
 pub mod math;
 pub use animations::{
     discrete_animation_property, ease as animation_ease, interpolate_css, AnimationEvent,
     AnimationSample, AnimationTarget, Animations,
 };
+pub mod overflow;
 mod parse_props;
 mod position_area;
 mod property;

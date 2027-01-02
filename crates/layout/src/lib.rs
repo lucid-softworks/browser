@@ -177,81 +177,183 @@ fn layout_flow(
     // Snapshot every table cell's colspan/rowspan from the DOM so `layout_table` (which only sees
     // the box tree + styles) can honor them without a new threaded parameter.
     capture_table_spans(doc);
-    let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
-    let bx_ctx = BuildCtx {
-        slots: Default::default(),
-        measurer,
-        styles,
-        intrinsic_sizes: images.sizes,
-        generated_sizes: images.generated,
-        vector_sizes: images.vector_sizes,
-        focused,
-    };
-    if let Some(block) = branch {
-        build_box(
-            doc,
-            block,
-            doc.get(block).parent,
-            &bx_ctx,
-            &mut root.children,
-        );
-    } else {
-        root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
-    }
+    // Measure auto scrollports with their full inline size first. Reserve
+    // tracks together in bounded passes, including nested scrollers.
+    let layout =
+        |columns: &std::collections::HashMap<dom::NodeId, usize>,
+         auto_scrollbars: &std::collections::HashMap<dom::NodeId, [bool; 2]>| {
+            let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+            let bx_ctx = BuildCtx {
+                columns,
+                auto_scrollbars,
+                slots: Default::default(),
+                measurer,
+                styles,
+                intrinsic_sizes: images.sizes,
+                generated_sizes: images.generated,
+                vector_sizes: images.vector_sizes,
+                focused,
+            };
+            if let Some(block) = branch {
+                build_box(
+                    doc,
+                    block,
+                    doc.get(block).parent,
+                    &bx_ctx,
+                    &mut root.children,
+                );
+            } else {
+                root.children = build_children(doc, doc.root(), Some(doc.root()), &bx_ctx);
+            }
 
-    // 2. The root is the viewport block. Lay it out against a containing block that is the
-    //    viewport: origin (0,0), width = viewport_width.
-    let viewport = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport_width,
-        height: viewport_height,
-    };
-    let containing = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport_width,
-        height: 0.0,
-    };
-    let (document_element, principal) = if branch.is_none() {
-        principal_style(doc, styles)
-    } else {
-        (None, None)
-    };
-    let principal_flow = principal
-        .map(|cs| (cs.writing_mode, cs.used_direction()))
-        .unwrap_or((style::WritingMode::HorizontalTb, style::Direction::Ltr));
-    let initial_flow = principal
-        .or_else(|| root.children.iter().find_map(|b| style_of(b, styles)))
-        .map(|s| (s.writing_mode, s.direction))
-        .unwrap_or(principal_flow);
-    // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
-    let ctx = Ctx {
-        grid_probes: &Default::default(),
-        table_probes: &Default::default(),
-        flex_probes: &Default::default(),
-        measuring_flex: false,
-        document_element,
-        orthogonal_height: viewport.height,
-        scroll_height_limit: viewport.height,
-        measuring_cyclic_padding: false,
-        parent_flow: principal_flow,
-        parent_line_clamp: None,
-        positioned: viewport,
-        positioned_flow: initial_flow,
-        fixed_flow: initial_flow,
-        min_content_height: false,
-        positioned_grid: None,
-        fixed: viewport,
-        defer_stretch: false,
-        query_height: viewport.height,
-        quirks_table_basis: None,
-        viewport,
-        // Sticky offsets use the viewport until a scrolling ancestor replaces it.
-        scrollport: Some(viewport),
-    };
-    root.viewport_reversed_x = principal_flow.0.block_reversed();
-    layout_block(&mut root, containing, ctx, styles, measurer);
+            // 2. The root is the viewport block. Lay it out against a containing block that is the
+            //    viewport: origin (0,0), width = viewport_width.
+            let gutter = root
+                .children
+                .iter()
+                .find_map(|b| b.node)
+                .filter(|&id| doc.get(id).parent == Some(doc.root()))
+                .and_then(|id| styles.get(&id))
+                .map(|cs| cs.scrollbar_gutters(true, [false; 2]))
+                .unwrap_or_default();
+            let viewport = Rect {
+                x: gutter.left,
+                y: gutter.top,
+                width: (viewport_width - gutter.left - gutter.right).max(0.),
+                height: (viewport_height - gutter.top - gutter.bottom).max(0.),
+            };
+            let containing = Rect {
+                height: 0.,
+                ..viewport
+            };
+            let (document_element, principal) = if branch.is_none() {
+                principal_style(doc, styles)
+            } else {
+                (None, None)
+            };
+            let principal_flow = principal
+                .map(|cs| (cs.writing_mode, cs.used_direction()))
+                .unwrap_or((style::WritingMode::HorizontalTb, style::Direction::Ltr));
+            let initial_flow = principal
+                .or_else(|| root.children.iter().find_map(|b| style_of(b, styles)))
+                .map(|s| (s.writing_mode, s.direction))
+                .unwrap_or(principal_flow);
+            // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
+            let ctx = Ctx {
+                grid_probes: &Default::default(),
+                table_probes: &Default::default(),
+                flex_probes: &Default::default(),
+                measuring_flex: false,
+                document_element,
+                orthogonal_height: viewport.height,
+                scroll_height_limit: viewport.height,
+                measuring_cyclic_padding: false,
+                parent_flow: principal_flow,
+                clamp: None,
+                positioned: viewport,
+                positioned_flow: initial_flow,
+                fixed_flow: initial_flow,
+                min_content_height: false,
+                positioned_grid: None,
+                fixed: viewport,
+                defer_stretch: false,
+                query_height: viewport.height,
+                quirks_table_basis: None,
+                viewport,
+                // Sticky offsets use the viewport until a scrolling ancestor replaces it.
+                scrollport: Some(viewport),
+            };
+            root.viewport_reversed_x = principal_flow.0.block_reversed();
+            layout_block(&mut root, containing, ctx, styles, measurer);
+            root
+        };
+    let mut auto = std::collections::HashMap::new();
+    let mut columns = std::collections::HashMap::new();
+    let mut root = layout(&columns, &auto);
+    // Measure the second axis after reflow. A horizontal bar may grow
+    // an auto-height container, while a fixed height loses client space.
+    for _ in 0..2 {
+        let mut changed = false;
+        let mut pending = vec![&root];
+        while let Some(b) = pending.pop() {
+            pending.extend(b.children.iter());
+            if let Some((id, (count, _))) = b.node.zip(b.column_geometry) {
+                if styles.get(&id).is_some_and(|s| s.column_markers.is_some())
+                    && columns.insert(id, count) != Some(count)
+                {
+                    changed = true;
+                }
+            }
+            if !b.style.clips_overflow || b.children.is_empty() {
+                continue;
+            }
+            let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
+                continue;
+            };
+            if !cs.overflow_scrollport
+                || cs.scrollbar_tracks([false; 2]) == cs.scrollbar_tracks([true; 2])
+            {
+                continue;
+            }
+            let mut axes = b.style.auto_scrollbar;
+            let gutter = cs.scrollbar_gutters(false, axes);
+            let mut port = b.dimensions.content;
+            block::inset_scrollport(&mut port, gutter);
+            if port.width <= 0. || port.height <= 0. {
+                continue;
+            }
+            let (block, inline) = cs.writing_mode.start_edges(cs.direction);
+            let reverse_x = [block, inline].contains(&style::EdgeSide::Right);
+            let reverse_y = [block, inline].contains(&style::EdgeSide::Bottom);
+            // Carry the furthest reachable edge through each ancestor's
+            // overflow clip. An expanded clip only contributes to scrollable
+            // overflow where descendant content actually fills it.
+            let ends = |r: Rect| {
+                [
+                    if reverse_x { -r.x } else { r.x + r.width },
+                    if reverse_y { -r.y } else { r.y + r.height },
+                ]
+            };
+            let starts = [ends(port)[0] - port.width, ends(port)[1] - port.height];
+            let mut children: Vec<_> = b.children.iter().map(|c| (c, [f32::INFINITY; 2])).collect();
+            while let Some((child, mut limit)) = children.pop() {
+                let rect = child.dimensions.border_box();
+                let border = ends(rect);
+                let edge = ends(child.dimensions.margin_box());
+                if rect.width > 0.
+                    && rect.height > 0.
+                    && (0..2).all(|i| limit[i].is_finite() || border[i] > starts[i])
+                {
+                    for i in 0..2 {
+                        axes[i] |= edge[i].min(limit[i]) > ends(port)[i] + 0.01;
+                    }
+                }
+                if axes == [true; 2] {
+                    break;
+                }
+                if child.style.has_overflow_clip() {
+                    let clip = ends(child.overflow_clip_geometry().0);
+                    for (i, clipped) in child.style.overflow_clip_axes().into_iter().enumerate() {
+                        if clipped {
+                            limit[i] = limit[i].min(clip[i]);
+                        }
+                    }
+                }
+                if (0..2).any(|i| !axes[i] && limit[i] > ends(port)[i] + 0.01) {
+                    children.extend(child.children.iter().map(|c| (c, limit)));
+                }
+            }
+            if cs.scrollbar_tracks(axes) != cs.scrollbar_tracks(b.style.auto_scrollbar) {
+                auto.insert(id, axes);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        drop(root);
+        root = layout(&columns, &auto);
+    }
     root
 }
 
@@ -6639,12 +6741,103 @@ mod tests {
     }
 
     #[test]
+    fn line_clamp_shares_the_limit_with_normal_block_descendants() {
+        for (properties, expected, height) in [
+            ("line-clamp: 2", "AB…", 24.),
+            ("line-clamp: auto; max-height: 2.5lh", "AB…", 24.),
+            ("line-clamp: 2 no-ellipsis", "AB", 24.),
+            ("line-clamp: auto; max-height: 0px", "", 0.),
+            ("line-clamp: 3", "ABC", 36.),
+            ("-webkit-line-clamp: 1", "ABC", 36.),
+        ] {
+            let mut doc = dom::Document::new();
+            let outer = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                outer,
+                "style",
+                &format!("{properties};font:10px/12px serif;white-space:pre"),
+            );
+            doc.append_child(outer, dom::NodeData::Text("A".into()));
+            let child = doc.append_element(outer, "div");
+            doc.append_child(child, dom::NodeData::Text("B\nC".into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+            let text: String = collect_text_box_list(&root)
+                .iter()
+                .filter_map(|b| match &b.content {
+                    BoxContent::Text(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, expected, "{properties}");
+            assert_eq!(rect_of(&root, outer).height, height, "{properties}");
+        }
+    }
+
+    #[test]
+    fn overflow_gutters_reserve_space_inside_a_fixed_width() {
+        for (overflow, gutter, offset, width) in [
+            ("auto", "auto", 0., 200.),
+            ("scroll", "auto", 0., 188.),
+            ("auto", "stable both-edges", 12., 176.),
+            ("clip", "stable", 0., 200.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let port = doc.append_element(parent, "div");
+            let child = doc.append_element(port, "div");
+            set_attr(
+                &mut doc,
+                port,
+                "style",
+                &format!("width:200px;overflow-y:{overflow};scrollbar-gutter:{gutter}"),
+            );
+            set_attr(&mut doc, child, "style", "height:10px;width:100%");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            let outer = rect_of(&root, port);
+            let inner = rect_of(&root, child);
+            assert_eq!(
+                (outer.width, inner.x - outer.x, inner.width),
+                (200., offset, width),
+                "{overflow} {gutter}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_edges_use_the_visual_box_and_scrollport_limits() {
+        for (overflow, margin, width) in [
+            ("clip", "border-box 3px", 130.),
+            ("clip", "content-box -5px", 90.),
+            ("hidden", "border-box -100px", 120.),
+            ("hidden", "8px", 120.),
+            ("hidden", "-5px", 110.),
+        ] {
+            let mut doc = dom::Document::new();
+            let block = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,block,"style",&format!("width:100px;height:100px;border:2px solid;padding:10px;overflow:{overflow};overflow-clip-margin:{margin}"));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 200., 200., &Stub, &HashMap::new(), None);
+            let b = find_box(&root, &|b| b.node == Some(block)).unwrap();
+            assert_eq!(
+                b.overflow_clip_geometry().0.width,
+                width,
+                "{overflow} {margin}"
+            );
+        }
+    }
+
+    #[test]
     fn line_clamp_reserves_an_ellipsis_only_for_hidden_content() {
         // Stub advances 6px per glyph at 10px. The second line has room
         // for "one two" at 42px, and for "one two…" at 48px.
         for (width, text, expected) in [
-            (42., "1234567 one two three", "1234567one tw…"),
-            (42., "1234567 one ab\u{301} next", "1234567one a…"),
+            // A fitting soft wrap takes precedence over cutting into a word.
+            (42., "1234567 one two three", "1234567one…"),
+            (42., "1234567 one ab\u{301} next", "1234567one…"),
+            (42., "1234567 abcdef\u{301} next", "1234567abcde…"),
             (42., "1234567 abcdefg next", "1234567abcdef…"),
             (48., "1234567 one two three", "1234567one two…"),
             (42., "1234567 one two", "1234567one two"),

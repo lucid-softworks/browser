@@ -177,6 +177,17 @@ pub(super) fn hit(ctx: &mut Ctx, scope: Option<NodeId>, op: &str, args: &[Value]
         }
         node = Some(target);
     }
+    // CSSOM View falls back to the root when the point is in the
+    // viewport but outside all element boxes.
+    if node.is_none() && finite && !outside && scope.is_none() {
+        let doc = state.doc.borrow();
+        node = doc
+            .get(doc.root())
+            .children
+            .iter()
+            .copied()
+            .find(|id| matches!(doc.get(*id).data, NodeData::Element(_)));
+    }
     let mut elements = vec![];
     while let Some(id) = node {
         let element = {

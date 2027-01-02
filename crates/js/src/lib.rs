@@ -182,6 +182,7 @@ struct HostState {
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.
+    flow_ends: RefCell<HashMap<usize, (f32, f32, [bool; 2])>>,
     inline_fragments: RefCell<HashMap<usize, Vec<layout::Rect>>>,
     /// Element border-box rects pushed by the engine after each (re)layout, keyed by node id.
     /// `(x, y, width, height)` in **CSS px**, document-absolute, top-origin. Empty until the first
@@ -344,6 +345,7 @@ impl HostState {
             computed_cache: RefCell::new(None),
             previous_class_style: RefCell::default(),
             hit_regions: RefCell::default(),
+            flow_ends: RefCell::default(),
             inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
             scroll_extents: RefCell::default(),
@@ -16213,7 +16215,8 @@ mod tests {
             const box = document.getElementById("box"), child = document.getElementById("child");
             function measure() {
                 box.scrollTo(500, 500);
-                return [box.scrollWidth, box.scrollHeight, box.scrollLeft, box.scrollTop].join();
+                return [box.scrollWidth, box.scrollHeight, box.clientWidth, box.clientHeight,
+                        box.scrollLeft, box.scrollTop].join();
             }
             const fit = measure();
             child.style.width = "160px";
@@ -16223,9 +16226,11 @@ mod tests {
             .into()],
             "https://example.test/",
         );
+        // Only the overflowing case reserves both 12px tracks. The 10px
+        // borders never contribute to the client size or scroll range.
         assert_eq!(
             out[0].value.as_deref(),
-            Some("100,50,0,0|160,90,60,40"),
+            Some("100,50,100,50,0,0|160,90,88,38,72,52"),
             "{out:?}"
         );
     }

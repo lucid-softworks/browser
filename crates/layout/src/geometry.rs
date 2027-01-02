@@ -136,13 +136,36 @@ pub(crate) fn order_for_paint(
     // z-indices. Extract them before sorting so ancestor clips and transforms
     // do not apply, then append in opening order for both paint and input.
     let mut layer = Vec::new();
-    if !doc.open_popovers.is_empty() || !doc.modal_dialogs.is_empty() {
+    if !doc.open_popovers.is_empty()
+        || !doc.modal_dialogs.is_empty()
+        || doc.fullscreen_element.is_some()
+    {
         collect_top_layer(root, doc, &mut layer);
         layer.sort_by_key(|(index, _)| *index);
     }
     order_context(root, styles);
     for (_, mut panel) in layer {
         order_context(&mut panel, styles);
+        // Absolute backdrops follow the initial containing block, which
+        // excludes root gutters. Fixed backdrops cover the whole viewport.
+        if crate::style_of(&panel, styles).is_some_and(|s| s.absolute_backdrop) {
+            if let Some(color) = panel
+                .style
+                .extras
+                .as_deref_mut()
+                .and_then(|e| e.modal_backdrop.take())
+            {
+                let mut rect = root.dimensions.content;
+                let (_, height, _) = style::viewport_metrics();
+                rect.height = height;
+                let mut backdrop =
+                    LayoutBox::new(crate::BoxContent::Block, crate::PaintStyle::default(), None);
+                backdrop.dimensions.content = rect;
+                backdrop.style.background_color = Some((color.r, color.g, color.b));
+                backdrop.style.background_alpha = color.a;
+                root.children.push(backdrop);
+            }
+        }
         root.children.push(panel);
     }
 }
@@ -156,6 +179,9 @@ fn collect_top_layer(
         let child = &mut parent.children[i];
         collect_top_layer(child, doc, layer);
         if let Some(index) = child.node.and_then(|id| {
+            if doc.fullscreen_element == Some(id) {
+                return Some(usize::MAX);
+            }
             doc.open_popovers.get_index_of(&id).or_else(|| {
                 doc.modal_dialogs
                     .get_index_of(&id)
@@ -695,12 +721,13 @@ fn collect_foregrounds(
     }
     // Reapply the scrollport clip around this phase's descendants. The
     // anonymous fragment has no DOM box of its own and scrolls with its owner.
-    if block.style.clips_overflow && foreground.len() > first {
+    if block.style.has_overflow_clip() && foreground.len() > first {
         let mut extras = crate::PaintExtras {
             scroll_owner: block.node,
             ..Default::default()
         };
         if let Some(source) = block.style.extras.as_ref() {
+            extras.overflow_clip_margin = source.overflow_clip_margin;
             extras.border_radius = source.border_radius;
             extras.border_radius_pct = source.border_radius_pct;
             extras.corner_radii.clone_from(&source.corner_radii);
@@ -708,13 +735,28 @@ fn collect_foregrounds(
         let mut clip = LayoutBox::new(
             crate::BoxContent::Anonymous,
             crate::PaintStyle {
-                clips_overflow: true,
+                clips_overflow: block.style.clips_overflow,
+                clip_axes: block.style.clip_axes,
+                auto_scrollbar: block.style.auto_scrollbar,
+                scroll_tracks: block.style.scroll_tracks,
+                // Preserve the border geometry for clipping without repainting it.
+                border_colors: Some(
+                    [style::Rgba {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0,
+                    }; 4],
+                ),
                 extras: Some(Box::new(extras)),
                 ..Default::default()
             },
             None,
         );
-        clip.dimensions.content = block.dimensions.padding_box();
+        // Keep the full box model so visual-box offsets and corner insets
+        // on the foreground fragment match the original clip.
+        clip.dimensions = block.dimensions;
+        clip.dimensions.margin = crate::Edges::default();
         clip.children = foreground.split_off(first);
         foreground.push(clip);
     }
@@ -840,6 +882,9 @@ pub fn node_rects(
 pub struct ClientRects {
     pub bounds: HashMap<usize, Rect>,
     pub fragments: HashMap<usize, Vec<Rect>>,
+    /// In-flow end edges relative to the scrollport, including anonymous
+    /// lines and generated content that have no DOM client rectangle.
+    pub flow_ends: HashMap<usize, (f32, f32, [bool; 2])>,
 }
 
 /// Stationary rectangles for one layout tree and scale. Discard on any
@@ -885,6 +930,7 @@ impl FixedScrollGeometry {
             }
             result.bounds.extend(moving.bounds);
             result.fragments.extend(moving.fragments);
+            result.flow_ends.extend(moving.flow_ends);
         }
         result
     }
@@ -916,7 +962,67 @@ fn scaled_rects(
             r.height *= to_css;
         }
     }
-    ClientRects { bounds, fragments }
+    let mut flow_ends = HashMap::new();
+    let mut pending = vec![root];
+    while let Some(b) = pending.pop() {
+        pending.extend(b.children.iter());
+        if !b.style.clips_overflow || b.children.is_empty() {
+            continue;
+        }
+        let Some(owner) = b.node.or_else(|| b.style.extras.as_deref()?.scroll_owner) else {
+            continue;
+        };
+        let Some(cs) = styles.get(&owner) else {
+            continue;
+        };
+        if !cs.overflow_scrollport && b.textarea_grid.is_none() {
+            continue;
+        }
+        let port = b.dimensions.padding_box();
+        let gutter = cs.scrollbar_gutters(false, b.style.auto_scrollbar);
+        let end = flow_ends.entry(owner.0).or_insert((0f32, 0f32, [false; 2]));
+        for (flag, measured) in end.2.iter_mut().zip(b.style.auto_scrollbar) {
+            *flag |= measured;
+        }
+        if let Some((count, step)) = b.column_geometry {
+            end.0 = end.0.max((count as f32 * step - cs.column_gap) * to_css);
+            end.1 = end.1.max(port.height * to_css);
+            continue;
+        }
+        for child in &b.children {
+            if crate::is_out_of_flow(child, styles) {
+                continue;
+            }
+            let rect = child.dimensions.margin_box();
+            let mut x = rect.x + rect.width;
+            let mut y = rect.y + rect.height;
+            // Alignment bounds use the in-flow position. Positioned ink is
+            // separately included by the CSSOM overflow walk.
+            if let Some(child_cs) =
+                crate::style_of(child, styles).filter(|c| c.position == style::Position::Relative)
+            {
+                x -= child_cs
+                    .left
+                    .or_else(|| child_cs.right.map(|v| -v))
+                    .unwrap_or(0.);
+                y -= child_cs
+                    .top
+                    .or_else(|| child_cs.bottom.map(|v| -v))
+                    .unwrap_or(0.);
+            }
+            end.0 = end
+                .0
+                .max((x - port.x - gutter.left + b.dimensions.padding.right) * to_css);
+            end.1 = end
+                .1
+                .max((y - port.y - gutter.top + b.dimensions.padding.bottom) * to_css);
+        }
+    }
+    ClientRects {
+        bounds,
+        fragments,
+        flow_ends,
+    }
 }
 
 /// Layout already applied translations to boxes and their descendants.

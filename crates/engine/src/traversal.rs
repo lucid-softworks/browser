@@ -8,8 +8,8 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl FontMeasurer<'_> {
-    fn measure_width(
+impl Fonts<'_> {
+    pub(crate) fn measure_width(
         &self,
         text: &str,
         px: f32,
@@ -17,12 +17,7 @@ impl FontMeasurer<'_> {
         family: Option<&str>,
         kerning: bool,
     ) -> f32 {
-        let font = Fonts {
-            system: self.font,
-            faces: self.faces,
-        }
-        .pick(family, weight)
-        .with_kerning(kerning);
+        let font = self.pick(family, weight).with_kerning(kerning);
         // RunFont accounts for both synthetic strokes and real weight axes.
         let mut total = 0.;
         font::emoji::runs(text, |text, emoji| {
@@ -63,11 +58,19 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
     }
 
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        self.measure_width(text, px, weight, family, true)
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .measure_width(text, px, weight, family, true)
     }
 
     fn unkerned_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        self.measure_width(text, px, weight, family, false)
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .measure_width(text, px, weight, family, false)
     }
 
     fn normal_font_extents(
@@ -332,9 +335,9 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
         }
     }
     let target = b.pointer_node().map(|_| b);
-    // A clipping box prevents descendants outside its padding box from receiving pointer input.
+    // Pointer input follows the same visual clip edge as the painter.
     if b.style.has_overflow_clip() {
-        let r = b.dimensions.padding_box();
+        let r = b.overflow_clip_geometry().0;
         let [clip_x, clip_y] = b.style.overflow_clip_axes();
         if (clip_x && (x < r.x || x >= r.x + r.width))
             || (clip_y && (y < r.y || y >= r.y + r.height))
@@ -349,7 +352,21 @@ pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&l
     // matching DOM elementFromPoint and allowing an overlapping button to receive its click.
     for c in b.children.iter().rev() {
         if let Some(n) = deepest_box_at(c, x, y) {
-            return Some(n);
+            // Text and images inside a generated control activate that control.
+            return Some(
+                if matches!(
+                    b.origin(),
+                    Some(
+                        layout::BoxOrigin::ColumnMarker(..)
+                            | layout::BoxOrigin::ScrollButton(..)
+                            | layout::BoxOrigin::ScrollMarker(..)
+                    )
+                ) {
+                    b
+                } else {
+                    n
+                },
+            );
         }
         // The modal backdrop intercepts clicks outside the panel.
         if c.style
@@ -925,6 +942,7 @@ pub(crate) fn compute_initial_rects(
         failed_images: Default::default(),
         linked_styles: Vec::new(),
         inline_fragments: geometry.fragments,
+        flow_ends: geometry.flow_ends,
         image_requests: Vec::new(),
         rects: rect_list,
         applied_scroll: HashMap::new(),

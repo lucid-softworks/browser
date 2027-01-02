@@ -785,6 +785,14 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
 /// Removed dialogs lose modality and removed popovers stay closed on reinsertion.
 fn clear_removed_top_layer(state: &HostState, child: dom::NodeId) {
     let mut doc = state.doc.borrow_mut();
+    let mut ancestor = doc.fullscreen_element;
+    while let Some(id) = ancestor {
+        if id == child {
+            doc.fullscreen_element = None;
+            break;
+        }
+        ancestor = doc.get(id).parent;
+    }
     if doc.open_popovers.is_empty() && doc.modal_dialogs.is_empty() {
         return;
     }
@@ -1295,13 +1303,17 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     // `ow`/`oh`.
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
-            crate::style_query::with_metric_styles(&state, path, |_doc, map| {
+            crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 map.get(&n).map_or((w, h, 0., 0.), |cs| {
+                    let propagated = doc.get(n).parent == Some(doc.root()) ||
+                        matches!(&doc.get(n).data,dom::NodeData::Element(el) if el.tag=="body" &&
+                            doc.get(n).parent.and_then(|id|map.get(&id)).is_some_and(|s|s.propagates_body_overflow(cs)));
+                    let gutter = if propagated {style::Edges::default()} else {cs.scrollbar_gutters(false,state.flow_ends.borrow().get(&n.0).map(|end|end.2).unwrap_or_default())};
                     (
-                        (w - cs.border.left - cs.border.right).max(0.0).round(),
-                        (h - cs.border.top - cs.border.bottom).max(0.0).round(),
-                        cs.border.left,
-                        cs.border.top,
+                        (w - cs.border.left - cs.border.right-gutter.left-gutter.right).max(0.0).round(),
+                        (h - cs.border.top - cs.border.bottom-gutter.top-gutter.bottom).max(0.0).round(),
+                        cs.border.left + gutter.left,
+                        cs.border.top + gutter.top,
                     )
                 })
             })
@@ -1385,6 +1397,17 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .get(&owner.0)
                 .copied()
                 .unwrap_or_default();
+            if let Some(&(end_x, end_y, _)) = state.flow_ends.borrow().get(&owner.0) {
+                // Column geometry is recorded before scrolling and uses
+                // the full set of fragments, including empty trailing space.
+                let multicol = crate::style_query::with_metric_styles(&state, path, |_, styles| {
+                    styles
+                        .get(&owner)
+                        .is_some_and(|s| s.column_count.is_some() || s.column_width.is_some())
+                });
+                width = width.max(if multicol { end_x } else { end_x + dx });
+                height = height.max(if multicol { end_y } else { end_y + dy });
+            }
             crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);
                 // The grid itself contributes to scrollable overflow, even
@@ -1436,8 +1459,9 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                     (left + client_w, top + client_h),
                     true,
                     ContainingBlocks::default(),
+                    (f32::INFINITY, f32::INFINITY),
                 )];
-                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks)) =
+                while let Some((parent, (x, y), (origin_x, origin_y), direct, mut blocks, limits)) =
                     pending.pop()
                 {
                     if let Some(cs) = map.get(&parent).filter(|_| rects.contains_key(&parent.0)) {
@@ -1471,6 +1495,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             _ => {}
                         }
                         let mut axes = (x, y);
+                        let mut clip = limits;
                         let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
                             let (rx, ry) = (rx + dx, ry + dy);
@@ -1505,7 +1530,18 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                     }
                                 }
                             }
-                            if x {
+                            // Empty border boxes and boxes wholly beyond either
+                            // scroll origin cannot enlarge the reachable region.
+                            // Their visible descendants can still contribute.
+                            let reachable = rw > 0.
+                                && rh > 0.
+                                && (if leftward {
+                                    rx < start_x
+                                } else {
+                                    rx + rw > left
+                                })
+                                && (if upward { ry < start_y } else { ry + rh > top });
+                            if x && reachable {
                                 width = width.max(if leftward {
                                     start_x - rx
                                 } else {
@@ -1522,21 +1558,62 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                                                 )
                                         })
                                         .map_or(0., |s| s.margin.right.max(0.));
-                                    rx + rw + end - left
+                                    (rx + rw + end).min(limits.0) - left
                                 });
                             }
-                            if y {
-                                height =
-                                    height.max(if upward { start_y - ry } else { ry + rh - top });
+                            if y && reachable {
+                                height = height.max(if upward {
+                                    start_y - ry
+                                } else {
+                                    (ry + rh).min(limits.1) - top
+                                });
                             }
                             if let Some(style) = map.get(&child) {
-                                let clips = |axis: &str| {
-                                    matches!(
-                                        style.extra_properties.get(axis).map(String::as_str),
-                                        Some("hidden" | "clip" | "scroll" | "auto")
-                                    )
-                                };
-                                axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
+                                if style.overflow_scrollport {
+                                    axes = (false, false);
+                                } else {
+                                    let margin = style
+                                        .extra_properties
+                                        .get("overflow-clip-margin")
+                                        .map_or("", String::as_str);
+                                    let extra = margin
+                                        .split_ascii_whitespace()
+                                        .last()
+                                        .and_then(|n| n.strip_suffix("px"))
+                                        .and_then(|n| n.parse::<f32>().ok())
+                                        .unwrap_or(0.);
+                                    let inset = |border: f32, padding: f32| {
+                                        if margin.starts_with("border-box") {
+                                            0.
+                                        } else if margin.starts_with("content-box") {
+                                            border + padding
+                                        } else {
+                                            border
+                                        }
+                                    };
+                                    if style
+                                        .extra_properties
+                                        .get("overflow-x")
+                                        .is_some_and(|v| v == "clip")
+                                    {
+                                        clip.0 = clip.0.min(
+                                            rx + rw + extra
+                                                - inset(style.border.right, style.padding.right),
+                                        );
+                                        axes.0 &= clip.0 > rx + rw;
+                                    }
+                                    if style
+                                        .extra_properties
+                                        .get("overflow-y")
+                                        .is_some_and(|v| v == "clip")
+                                    {
+                                        clip.1 = clip.1.min(
+                                            ry + rh + extra
+                                                - inset(style.border.bottom, style.padding.bottom),
+                                        );
+                                        axes.1 &= clip.1 > ry + rh;
+                                    }
+                                }
                             }
                         }
                         let node = doc.get(child);
@@ -1547,7 +1624,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // A boxless wrapper forwards the direct block's
                             // end margin to the same scrolling area.
                             let direct = direct && !rects.contains_key(&child.0);
-                            pending.push((child, axes, (start_x, start_y), direct, blocks));
+                            pending.push((child, axes, (start_x, start_y), direct, blocks, clip));
                         }
                     }
                 }
@@ -1817,7 +1894,16 @@ fn prim_element_matches(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
     let node = arg_node(scope, &args, 0);
     let selectors = arg_str(scope, &args, 1);
     let state = host_state(scope);
-    match node.and_then(|id| style::element_matches(&state.doc.borrow(), id, &selectors)) {
+    let snapshot = selectors
+        .contains(":target-")
+        .then(|| {
+            crate::style_query::with_metric_styles(&state, None, style::overflow::with_link_states)
+        })
+        .flatten();
+    let doc = state.doc.borrow();
+    match node
+        .and_then(|id| style::element_matches(snapshot.as_ref().unwrap_or(&doc), id, &selectors))
+    {
         Some(matched) => rv.set_bool(matched),
         None => rv.set_null(),
     }

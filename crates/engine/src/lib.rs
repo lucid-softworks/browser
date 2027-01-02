@@ -2815,25 +2815,25 @@ mod tests {
             e.console_eval(&format!(
                 "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
             )),
-            "140,0,0"
+            "152,0,0"
         );
         assert_eq!(
             e.console_eval(&format!(
                 "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
             )),
-            "140,0,0"
+            "152,0,0"
         );
         e.render();
         assert_eq!(
             e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
-            "140,80,0"
+            "152,68,0"
         );
         e.render();
         assert_eq!(
             e.console_eval("target.getBoundingClientRect().bottom"),
             "100"
         );
-        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "160,80,80");
+        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "166,68,92");
         e.render();
         assert_eq!(
             e.console_eval("target.scrollIntoView();inner.scrollTop"),
@@ -2866,6 +2866,141 @@ mod tests {
             e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
             "140"
         );
+    }
+
+    #[test]
+    fn overflow_scrollend_observes_both_offsets_once() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <div id="port" style="width:100px;height:100px;overflow:auto">
+              <div style="height:400px;width:400px"></div>
+            </div><script>
+            window.seen=[];
+            port.addEventListener("scrollend",e=>seen.push([e.isTrusted,port.scrollLeft,port.scrollTop].join()));
+            </script>"#,
+            "element-scroll-end.html",
+            300,
+            200,
+        );
+        e.console_eval("port.scrollLeft=40;port.scrollTop=20");
+        e.tick();
+        e.tick();
+        e.console_eval("port.scrollTop=20");
+        e.tick();
+        assert_eq!(e.console_eval("seen.join(';')"), "true,40,20");
+    }
+
+    #[test]
+    fn overflow_clip_margin_updates_intersection() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+          <div style="height:110px"></div>
+          <div id="port" style="overflow:clip;overflow-clip-margin:20px;width:50px;height:50px">
+            <div id="target" style="position:relative;top:-40px;width:50px;height:100px"></div>
+          </div><script>
+          window.seen=[];
+          new IntersectionObserver(([entry])=>seen.push(entry.isIntersecting)).observe(target);
+          </script>"#,
+            "clip-intersection.html",
+            200,
+            100,
+        );
+        e.tick();
+        e.console_eval("port.style.overflowClipMargin='0px'");
+        e.render();
+        e.tick();
+        assert_eq!(e.console_eval("seen.join()"), "true,false");
+    }
+
+    #[test]
+    fn overflow_fullscreen_escapes_ancestor_clip() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+          <div style="overflow:hidden;width:50px;height:50px">
+            <div id="panel" style="height:100px;background:green"></div>
+          </div><script>panel.onclick=()=>panel.requestFullscreen()</script>"#,
+            "fullscreen-clip.html",
+            300,
+            200,
+        );
+        e.dispatch_click(20., 20.);
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("document.fullscreenElement===panel"), "true");
+        assert_eq!(px_at(&e, 150, 150), (0, 128, 0));
+        e.console_eval("document.exitFullscreen()");
+        e.tick();
+        assert_eq!(e.console_eval("document.fullscreenElement===null"), "true");
+    }
+
+    #[test]
+    fn overflow_columns_generate_one_marker_per_fragment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+          #port {height:40px;width:300px;columns:3;gap:0;column-fill:auto;line-height:20px;overflow:hidden;scroll-marker-group:before}
+          #port::scroll-marker-group {display:flex;height:20px;width:300px;justify-content:space-between}
+          #port::column::scroll-marker {display:flex;background:green;width:20px;height:20px;content:"*"}
+          </style><div id="port">A<br>B<br>C<br>D<br>E<br>F<br>G<br>H<br>I</div>"#,
+            "column-fragments.html",
+            400,
+            250,
+        );
+        assert_eq!(e.console_eval("port.scrollWidth"), "500");
+        for x in [10, 80, 150, 220, 290] {
+            assert_eq!(px_at(&e, x, 10), (0, 128, 0), "marker at {x}");
+        }
+        e.dispatch_click(85., 12.);
+        assert_eq!(e.console_eval("port.scrollLeft"), "100");
+    }
+
+    #[test]
+    fn overflow_target_links_follow_their_scroller() {
+        let mut e = load_rendered(
+            r##"<!doctype html><style>
+          nav {scroll-target-group:auto}
+          a:target-current {color:green}
+          #port {height:100px;overflow:auto}
+          section {height:100px}
+          </style><nav><a id="one" href="#first">One</a><a id="two" href="#second">Two</a></nav>
+          <div id="port"><section id="first"></section><section id="second"></section></div>"##,
+            "scroll-links.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector(':target-current').id"),
+            "one"
+        );
+        e.console_eval("port.scrollTop=100");
+        e.tick();
+        assert_eq!(e.console_eval("[one.matches(':target-before'),two.matches(':target-current'),getComputedStyle(two).color].join(';')"),"true;true;rgb(0, 128, 0)");
+        e.console_eval("two.removeAttribute('href')");
+        assert_eq!(
+            e.console_eval("document.querySelector(':target-current').id"),
+            "one"
+        );
+    }
+
+    #[test]
+    fn overflow_marker_tracks_the_selected_child() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+          #port {height:100px;overflow:auto;scroll-marker-group:after}
+          #port::scroll-marker-group {display:flex}
+          section {height:100px}
+          section::scroll-marker {content:"";background:red}
+          section::scroll-marker:target-current {background:green}
+          section::scroll-marker:target-before {background:blue}
+          </style><div id="port"><section id="first"></section><section id="second"></section></div>"#,
+            "marker-selection.html",
+            300,
+            200,
+        );
+        let colors = "[first,second].map(el=>getComputedStyle(el,'::scroll-marker').backgroundColor).join(';')";
+        assert_eq!(e.console_eval(colors), "rgb(0, 128, 0);rgb(255, 0, 0)");
+        e.console_eval("port.scrollTop=100");
+        e.tick();
+        assert_eq!(e.console_eval(colors), "rgb(0, 0, 255);rgb(0, 128, 0)");
     }
 
     #[test]
@@ -3412,9 +3547,9 @@ mod tests {
             200,
         );
         let read="(()=>{let s=document.querySelector('section');return [s.offsetWidth,s.clientWidth,s.scrollWidth,s.scrollHeight,s.offsetTop,s.scrollWidth].join()})()";
-        assert_eq!(e.console_eval(read), "96,90,125,60,0,125");
+        assert_eq!(e.console_eval(read), "96,78,125,60,0,125");
         e.console_eval("document.querySelector('div').style.cssText='width:220px;height:75px'");
-        assert_eq!(e.console_eval(read), "96,90,220,75,0,220");
+        assert_eq!(e.console_eval(read), "96,78,220,75,0,220");
         e.console_eval("document.querySelector('div').remove()");
         assert_eq!(e.console_eval(read), "96,90,90,40,0,90");
     }
@@ -3731,16 +3866,16 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             e.console_eval(&format!(
                 "box.scrollTo(999,999);box.scrollTo(999,999);{metrics}"
             )),
-            "80,100,180,150"
+            "92,112,180,150"
         );
         e.render();
-        assert_eq!(e.console_eval(metrics), "80,100,180,150");
+        assert_eq!(e.console_eval(metrics), "92,112,180,150");
         assert_eq!(
             e.console_eval(&format!("child.style.height='70px';{metrics}")),
-            "80,20,180,70"
+            "92,32,180,70"
         );
         e.render();
-        assert_eq!(e.console_eval(metrics), "80,20,180,70");
+        assert_eq!(e.console_eval(metrics), "92,32,180,70");
     }
 
     #[test]
@@ -3793,7 +3928,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
 
         assert_eq!(
             e.console_eval("box.scrollWidth+','+box.scrollHeight+','+box.clientHeight"),
-            "100,150,50"
+            "100,150,38"
         );
         let before = e
             .console_eval("child.getBoundingClientRect().top")
@@ -3809,7 +3944,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
         assert!((after - (before - 80.0)).abs() < 0.1, "{before} -> {after}");
 
         // Overscroll clamps, while overflow:visible never establishes a scroll container.
-        assert_eq!(e.console_eval("box.scrollTop=999; box.scrollTop"), "100");
+        assert_eq!(e.console_eval("box.scrollTop=999; box.scrollTop"), "112");
         assert_eq!(
             e.console_eval("visible.scrollTop=20; visible.scrollTop"),
             "0"
@@ -3847,7 +3982,7 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             e.render();
             assert_eq!(
                 e.console_eval("outer.scrollTo(999,999); outer.scrollLeft+','+outer.scrollTop"),
-                format!("{},{}", width - 50, height - 50),
+                format!("{},{}", width - 38, height - 38),
                 "{overflow}"
             );
         }
@@ -19571,14 +19706,19 @@ window.seen=[];target.addEventListener("wheel",e=>{if(!seen.length)e.preventDefa
             );
             let mut e = load_rendered(&html, "nested-scroll-thumb.html", 240, 120);
             let white = (255, 255, 255);
+            let track = if overflow == "auto" {
+                (240, 240, 240)
+            } else {
+                white
+            };
             let thumb = px_at(&e, 20, 38);
-            assert_eq!(thumb != white, overflow == "auto");
-            assert_eq!(px_at(&e, 95, 38), white);
+            assert_eq!(thumb != track, overflow == "auto");
+            assert_eq!(px_at(&e, 95, 38), track);
             assert_eq!(px_at(&e, 20, 41), white);
             if overflow == "auto" {
                 e.scroll_horizontal_at(20., 10., 200.);
                 e.render();
-                assert_eq!(px_at(&e, 20, 38), white);
+                assert_eq!(px_at(&e, 20, 38), track);
                 assert_eq!(px_at(&e, 95, 38), thumb);
                 assert_eq!(px_at(&e, 111, 38), white);
                 e.scroll_horizontal_at(20., 10., -200.);

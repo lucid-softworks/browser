@@ -344,9 +344,9 @@ impl Engine {
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
         }
-        if !horizontal && !self.frame_renderers.is_empty() {
+        if !self.frame_renderers.is_empty() {
             if let Some(id) = self.mouse_target(x, y) {
-                if self.scroll_frame(id, delta) {
+                if self.scroll_frame(id, delta, horizontal) {
                     return;
                 }
             }
@@ -499,9 +499,27 @@ impl Engine {
             self.ordinary_link(node, true)
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://")),
         );
-        let (mut snapshot, mut console, _) =
+        let scroll_control = self
+            .layout_cache
+            .as_ref()
+            .and_then(|cache| deepest_box_at(&cache.root, x + self.scroll_x, y + self.scroll_y))
+            .and_then(|b| b.origin())
+            .filter(|origin| {
+                matches!(
+                    origin,
+                    layout::BoxOrigin::ColumnMarker(..)
+                        | layout::BoxOrigin::ScrollButton(..)
+                        | layout::BoxOrigin::ScrollMarker(..)
+                )
+            });
+        let (mut snapshot, mut console, allowed) =
             session.dispatch_modified_mouse(None, node.0, "click", (cx, cy), modifiers);
         js::set_blank_link(None);
+        if let Some(origin) = scroll_control.filter(|_| allowed) {
+            let (updated, lines) = session.activate_scroll_control(origin);
+            snapshot = updated;
+            console.extend(lines);
+        }
         snapshot.prune_invalid();
 
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text
@@ -807,6 +825,43 @@ impl Engine {
         // Text runs belong to their enclosing element. Non-bubbling enter
         // and leave events must target the same element as the press.
         let node = self.mouse_target(x, y);
+        let mut control_changed = false;
+        if let (Some(cache), Some(session), LoadState::Loaded { doc: Some(doc), .. }) =
+            (&self.layout_cache, &self.session, &self.state)
+        {
+            let next =
+                deepest_box_at(&cache.root, x + self.scroll_x, y + self.scroll_y).and_then(|b| {
+                    match b.origin()? {
+                        layout::BoxOrigin::ScrollMarkerGroup(owner) => {
+                            Some(dom::ScrollControl::Group(owner))
+                        }
+                        layout::BoxOrigin::ScrollButton(owner, index) => {
+                            Some(dom::ScrollControl::Button { owner, index })
+                        }
+                        layout::BoxOrigin::ScrollMarker(target, _) => {
+                            let mut node = doc.get(target).parent;
+                            while let Some(owner) = node {
+                                if cache.styles.get(&owner).is_some_and(|s| {
+                                    s.marker_group.is_some() && s.overflow_scrollport
+                                }) {
+                                    return Some(dom::ScrollControl::Marker { owner, target });
+                                }
+                                node = doc.get(owner).parent;
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                });
+            if next != doc.hovered_scroll_control {
+                let (snapshot, lines) = session.hover_scroll_control(next);
+                self.adopt_frame_snapshot(snapshot, lines);
+                control_changed = true;
+            }
+        }
+        if node == self.hovered_node && control_changed {
+            return true;
+        }
         // Unchanged target: no-op (hover stays cheap; we avoid per-pixel churn).
         if node == self.hovered_node {
             return false;
@@ -1198,6 +1253,43 @@ impl Engine {
         let view_left = self.scroll_x;
         let view_right = view_left + root_w;
 
+        // Intersect the target with ancestor clips, leaving its own bounding
+        // box intact for boundingClientRect and the ratio denominator.
+        let mut clips: HashMap<_, _> = targets
+            .iter()
+            .filter(|t| matches!(t.kind, ObsKind::Io))
+            .map(|t| (t.node_id, None))
+            .collect();
+        if !clips.is_empty() {
+            let mut pending = vec![(
+                &cache.root,
+                [
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::INFINITY,
+                ],
+            )];
+            while let Some((b, mut edges)) = pending.pop() {
+                if let Some(slot) = b.node.and_then(|n| clips.get_mut(&n.0)) {
+                    slot.get_or_insert(edges);
+                }
+                if b.style.has_overflow_clip() {
+                    let [x, y] = b.style.overflow_clip_axes();
+                    let clip = b.overflow_clip_geometry().0;
+                    if x {
+                        edges[0] = edges[0].max(clip.x);
+                        edges[2] = edges[2].min(clip.x + clip.width);
+                    }
+                    if y {
+                        edges[1] = edges[1].max(clip.y);
+                        edges[3] = edges[3].min(clip.y + clip.height);
+                    }
+                }
+                pending.extend(b.children.iter().map(|child| (child, edges)));
+            }
+        }
+
         // Build the delivery JSON, recording only changed/initial observations.
         let mut items: Vec<String> = Vec::new();
         for t in &targets {
@@ -1213,10 +1305,11 @@ impl Engine {
                     let ex1 = rect.x + rect.width;
                     let ey1 = rect.y + rect.height;
                     let [top, right, bottom, left] = t.margin;
-                    let ix0 = ex0.max(view_left - left);
-                    let iy0 = ey0.max(view_top - top);
-                    let ix1 = ex1.min(view_right + right);
-                    let iy1 = ey1.min(view_bottom + bottom);
+                    let [cx0, cy0, cx1, cy1] = clips[&t.node_id].unwrap_or([ex0, ey0, ex1, ey1]);
+                    let ix0 = ex0.max(view_left - left).max(cx0);
+                    let iy0 = ey0.max(view_top - top).max(cy0);
+                    let ix1 = ex1.min(view_right + right).min(cx1);
+                    let iy1 = ey1.min(view_bottom + bottom).min(cy1);
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;

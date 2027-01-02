@@ -2656,7 +2656,10 @@ pub(crate) fn apply_declaration(
         }
         "container-type" => {
             let lower = val.trim().to_ascii_lowercase();
-            if matches!(lower.as_str(), "size" | "inline-size" | "normal") {
+            if matches!(
+                lower.as_str(),
+                "size" | "inline-size" | "normal" | "anchored"
+            ) {
                 style.extra_properties.insert(prop.into(), lower);
             }
         }
@@ -3550,20 +3553,46 @@ pub(crate) fn apply_declaration(
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "cover" => "cover".to_owned(),
                 "contain" => "contain".to_owned(),
+                "none" => "none".to_owned(),
+                "scale-down" => "scale-down".to_owned(),
                 "initial" | "unset" | "fill" => "fill".to_owned(),
                 "inherit" => parent.get_property(prop),
                 _ => return,
             };
             style.extra_properties.insert(prop.into(), value);
         }
-        "text-overflow" => {
-            let value = match val.trim().to_ascii_lowercase().as_str() {
-                "ellipsis" => "ellipsis".to_string(),
-                "clip" | "initial" | "unset" => "clip".to_string(),
-                "inherit" => parent.get_property(prop),
-                _ => return,
+        "scroll-axis-lock"
+        | "scroll-target-group"
+        | "scroll-marker-group"
+        | "overflow-clip-margin"
+        | "text-overflow"
+        | "scrollbar-gutter" => {
+            let value = match val.trim() {
+                "initial" | "unset" | "revert" => crate::overflow::initial(prop).map(str::to_owned),
+                "inherit" => Some(parent.get_property(prop)),
+                _ => crate::overflow::value(prop, val, Some(style.font_size)),
             };
-            style.extra_properties.insert(prop.into(), value);
+            if let Some(value) = value {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
+        "scroll-snap-align" => {
+            let value = val.trim().to_ascii_lowercase();
+            let values: Vec<_> = value.split_ascii_whitespace().collect();
+            if (1..=2).contains(&values.len())
+                && values
+                    .iter()
+                    .all(|v| matches!(*v, "none" | "center" | "start" | "end"))
+            {
+                style.extra_properties.insert(prop.into(), values.join(" "));
+            }
+        }
+        "scrollbar-color" => {
+            let value = val.trim();
+            if value == "auto" || crate::overflow::scrollbar_colors(value, current_color).is_some()
+            {
+                style.extra_properties.insert(prop.into(), value.into());
+            }
         }
         "scrollbar-width" => {
             let value = val.trim().to_ascii_lowercase();
@@ -3578,8 +3607,13 @@ pub(crate) fn apply_declaration(
             };
             style.extra_properties.insert(prop.into(), width.into());
         }
-        "overflow" | "overflow-x" | "overflow-y" => {
-            let lower = val.trim().to_ascii_lowercase();
+        "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" => {
+            let prop = crate::overflow::physical_axis(prop, style.writing_mode);
+            let lower = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" | "revert" => "visible".into(),
+                v => v.into(),
+            };
             let values: Vec<_> = lower.split_whitespace().collect();
             let valid = |v: &&str| matches!(*v, "visible" | "hidden" | "clip" | "scroll" | "auto");
             if !values.is_empty()
@@ -4582,12 +4616,13 @@ pub(crate) fn apply_declaration(
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
             style.width_fit_content = val.trim().eq_ignore_ascii_case("fit-content");
             style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
-            style.width_math = (val.contains('%')
-                && (val.contains("min(")
-                    || val.contains("max(")
-                    || val.contains("clamp(")
-                    || val.contains("sign(")
-                    || val.contains("round("))
+            style.width_math = ((val.contains("ch") && val.contains('(') && !val.contains('%')
+                || val.contains('%')
+                    && (val.contains("min(")
+                        || val.contains("max(")
+                        || val.contains("clamp(")
+                        || val.contains("sign(")
+                        || val.contains("round(")))
                 && math::Metrics::current(style.font_size)
                     .length(val, Some(100.))
                     .is_some())
@@ -4827,9 +4862,8 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.insert(prop.into(), value);
             }
         }
-        "-webkit-line-clamp" | "line-clamp" => {
-            // `<integer>` (≥1) clamps to that many lines; `none` (or anything else) clears it.
-            style.line_clamp = val.trim().parse::<u32>().ok().filter(|&n| n > 0);
+        "-webkit-line-clamp" | "line-clamp" | "max-lines" | "continue" | "block-ellipsis" => {
+            crate::line_clamp::apply(style, parent, prop, val);
         }
         "text-transform" => match val.trim().to_ascii_lowercase().as_str() {
             "none" | "initial" => style.text_transform = TextTransform::None,

@@ -305,6 +305,7 @@ pub(crate) enum Pseudo {
     FocusWithin,
     FocusVisible,
     Modal,
+    Fullscreen,
     PopoverOpen,
     /// `:lang(<ident>)` — matches if the element's (inherited) `lang` equals the argument or begins
     /// with `<arg>-`. The argument is stored lowercased.
@@ -323,6 +324,7 @@ pub(crate) enum Pseudo {
     /// Unrecognized syntax is an error in unforgiving DOM selector lists.
     Unknown,
     Target(Option<dom::NodeId>),
+    ScrollTarget(std::cmp::Ordering),
     Scope(Option<dom::NodeId>),
 }
 
@@ -959,6 +961,51 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                             after_pe = n;
                             Some(PseudoElement::Other(key))
                         }
+                        "column" if double_colon && pe_arg.is_none() && after_pe < n => {
+                            let tail = chars[after_pe..]
+                                .iter()
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            let suffix = tail.strip_prefix("::scroll-marker")?;
+                            if !matches!(suffix, "" | ":target-current") {
+                                return None;
+                            }
+                            spec.c += 1;
+                            if !suffix.is_empty() {
+                                spec.b += 1;
+                            }
+                            after_pe = n;
+                            Some(PseudoElement::Other(format!(
+                                "column::scroll-marker{suffix}"
+                            )))
+                        }
+                        "scroll-button" | "scroll-marker" | "scroll-marker-group"
+                            if double_colon =>
+                        {
+                            let mut key = pseudo_element_key(&pe_name_l, pe_arg.as_deref())?;
+                            let state = chars[after_pe..]
+                                .iter()
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            if !state.is_empty() {
+                                let valid = match state.as_str() {
+                                    ":focus" | ":active" | ":hover" | ":focus-visible"
+                                    | ":focus-within" => true,
+                                    ":enabled" | ":disabled" => pe_name_l == "scroll-button",
+                                    ":target-before" | ":target-after" | ":target-current" => {
+                                        pe_name_l == "scroll-marker"
+                                    }
+                                    _ => false,
+                                };
+                                if !valid {
+                                    return None;
+                                }
+                                spec.b += 1;
+                                key.push_str(&state);
+                                after_pe = n;
+                            }
+                            Some(PseudoElement::Other(key))
+                        }
                         "slotted" if double_colon => {
                             let arg = pe_arg.as_deref()?.trim();
                             let tail: String = chars[after_pe..].iter().collect();
@@ -1133,6 +1180,9 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     let plain: &[&str] = &[
         "first-line",
         "first-letter",
+        "scroll-marker",
+        "scroll-marker-group",
+        "column",
         "marker",
         "placeholder",
         "selection",
@@ -1147,6 +1197,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
     ];
 
     match arg {
+        Some(raw) if name == "scroll-button" => crate::overflow::scroll_button(raw),
         Some(raw) => {
             if !functional.contains(&name) {
                 return None; // a non-functional pseudo got an argument → invalid
@@ -1514,9 +1565,13 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "focus-within" => Pseudo::FocusWithin,
         "focus-visible" => Pseudo::FocusVisible,
         "modal" => Pseudo::Modal,
+        "fullscreen" => Pseudo::Fullscreen,
         "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
+        "target-before" => Pseudo::ScrollTarget(std::cmp::Ordering::Less),
+        "target-current" => Pseudo::ScrollTarget(std::cmp::Ordering::Equal),
+        "target-after" => Pseudo::ScrollTarget(std::cmp::Ordering::Greater),
         "scope" => Pseudo::Scope(None),
         "host" => {
             if let Some(arg) = arg {
@@ -2805,6 +2860,7 @@ fn pseudo_matches(
                 && (!POINTER_FOCUS.get() || dom::is_editable_text_field(doc, id))
         }
         Pseudo::Modal => doc.modal_dialogs.contains(&id),
+        Pseudo::Fullscreen => doc.fullscreen_element == Some(id),
         Pseudo::PopoverOpen => doc.open_popovers.contains(&id),
         Pseudo::FocusWithin => {
             let f = interaction_focused();
@@ -2826,6 +2882,7 @@ fn pseudo_matches(
         Pseudo::Is(list) | Pseudo::Where(list) => {
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
+        Pseudo::ScrollTarget(order) => doc.scroll_link_states.get(&id) == Some(order),
         Pseudo::Target(node) => node.or(doc.fragment_target()) == Some(id),
         Pseudo::Host(_) | Pseudo::NeverMatch | Pseudo::Unknown => false,
     }
@@ -3029,7 +3086,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
          h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin-block: 1em }
-         img, canvas, video { overflow: clip }
+         img, canvas, video, iframe, embed, object, audio { overflow: clip; overflow-clip-margin: content-box }
          svg { forced-color-adjust: none }
          div { display: block }
          section { display: block }
@@ -3046,6 +3103,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
          nobr { white-space: nowrap }
+         textarea { overflow: auto }
          pre, code, kbd, samp, tt, textarea { font-family: monospace }
          noframes { display: none }
          frameset, frame { display: block }
@@ -3075,6 +3133,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          address { display: block }
          dialog { display: none; margin: auto; padding: 1em; border: 2px solid #767676; background-color: #ffffff; color: #000000 }
          dialog[open] { display: block }
+         :fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width:100vw !important; height:100vh !important }
+         :fullscreen::backdrop { background-color:black; position:fixed }
          dialog:modal { position: fixed; left: 0; right: 0; top: 0; bottom: 0 }
          dialog:modal::backdrop { background-color: rgba(0,0,0,0.1) }
          [popover] { position: fixed; padding: 0.25em; border: 2px solid; margin: auto }

@@ -360,11 +360,16 @@ fn image_target(
     let Some(fit) = b.style.image_fit else {
         return (0., 0., width, height);
     };
-    let fit = match fit {
-        layout::ImageFit::Cover => style::BgSize::Cover,
-        layout::ImageFit::Contain => style::BgSize::Contain,
+    let natural = (img.w as f32, img.h as f32);
+    let ratio = Some(natural.0 / natural.1.max(1.));
+    let (w, h) = match fit {
+        layout::ImageFit::Natural => natural,
+        layout::ImageFit::ScaleDown if natural.0 <= width && natural.1 <= height => natural,
+        layout::ImageFit::Cover => fit_size(ratio, width, height, style::BgSize::Cover),
+        layout::ImageFit::Contain | layout::ImageFit::ScaleDown => {
+            fit_size(ratio, width, height, style::BgSize::Contain)
+        }
     };
-    let (w, h) = fit_size(Some(img.w as f32 / img.h.max(1) as f32), width, height, fit);
     let center = style::BgLen::Pct(0.5);
     let (x, y) = b
         .style
@@ -381,15 +386,17 @@ pub(crate) fn scale_alpha(a: u8, opacity: f32) -> u8 {
 }
 
 /// Fit an end marker without splitting combining sequences or emoji.
-fn ellipsize(
-    text: &str,
+fn ellipsize<'a>(
+    text: &'a str,
     available: f32,
+    marker_width: f32,
     font: &dyn GlyphRasterizer,
     px: f32,
     spacing: f32,
     word_spacing: f32,
-) -> String {
-    let mut width = font.advance('…', px);
+    at_line_start: bool,
+) -> &'a str {
+    let mut width = marker_width;
     let mut previous = None;
     for (start, cluster) in layout::grapheme_indices(text) {
         for ch in cluster.chars() {
@@ -407,13 +414,13 @@ fn ellipsize(
         }
         if width > available {
             // When the first character cannot fit with the marker, clip it instead.
-            if start == 0 {
-                return cluster.to_owned();
+            if start == 0 && at_line_start {
+                return cluster;
             }
-            return format!("{}…", &text[..start]);
+            return &text[..start];
         }
     }
-    text.to_owned()
+    text
 }
 
 /// Paint a box, multiplying every painted alpha by `effective_opacity` (the product of this
@@ -444,7 +451,7 @@ pub(crate) fn paint_box_opacity(
     // colors backplate spans (the WPT refs paint a full-width Canvas block behind each text line,
     // not just the glyph run).
     line_x: (f32, f32),
-    ellipsis_end: Option<f32>,
+    ellipsis_end: Option<(f32, &layout::PaintStyle)>,
     inherited_fill: Option<&dyn Fn(i32, i32) -> Color>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
     mut collector: Option<&mut Collector<'_>>,
@@ -1280,18 +1287,59 @@ pub(crate) fn paint_box_opacity(
                 }
                 // Only shorten painted glyphs. Selection, copying and scroll geometry
                 // continue to use the original text and its full advance.
-                let shortened = ellipsis_end
-                    .filter(|end| dx + content.width * sx > *end)
-                    .map(|end| {
-                        ellipsize(
-                            s,
-                            end - dx,
-                            &font,
-                            fs,
-                            b.style.letter_spacing * scale,
-                            b.style.word_spacing * scale,
-                        )
-                    });
+                let right = dx + content.width * sx;
+                let overflow = ellipsis_end.filter(|(end, _)| dx < *end && right > *end);
+                let mut marker_x = None;
+                let mut x = x;
+                let shortened = overflow.map(|(end, owner)| {
+                    let marker = owner.text_ellipsis.as_deref().unwrap_or_default();
+                    let width = fonts.measure_width(
+                        marker,
+                        owner.font_size * scale,
+                        owner.font_weight,
+                        owner.font_family.as_deref(),
+                        owner.kerning,
+                    ) + marker.chars().count() as f32 * owner.letter_spacing * scale;
+
+                    if owner.ellipsis_rtl {
+                        // Keep a suffix of the visually ordered run. Its right
+                        // edge stays fixed as the leftmost clusters disappear.
+                        let mut start = s.len();
+                        let mut pen = right;
+                        let mut next = None;
+                        for (index, cluster) in layout::grapheme_indices(s).rev() {
+                            let mut left = pen;
+                            for ch in cluster.chars().rev() {
+                                left -= font.advance(ch, fs) + b.style.letter_spacing * scale;
+                                if let Some(c) = next {
+                                    left -= font.kerning(ch, c, fs);
+                                }
+                                if matches!(ch, ' ' | '\u{a0}') {
+                                    left -= b.style.word_spacing * scale;
+                                }
+                                next = Some(ch);
+                            }
+                            if left < end + width - 0.01 {
+                                break;
+                            }
+                            start = index;
+                            pen = left;
+                        }
+                        x = pen;
+                        marker_x = Some(pen - width);
+                        return &s[start..];
+                    }
+                    ellipsize(
+                        s,
+                        end - dx,
+                        width,
+                        &font,
+                        fs,
+                        b.style.letter_spacing * scale,
+                        b.style.word_spacing * scale,
+                        dx <= line_x.0 + 0.01,
+                    )
+                });
                 if let Some(layers) = &b.style.text_shadows {
                     for shadow in layers.iter().rev() {
                         let c = shadow.color;
@@ -1307,7 +1355,7 @@ pub(crate) fn paint_box_opacity(
                             draw_run_with_fill(
                                 fb,
                                 &font,
-                                shortened.as_deref().unwrap_or(s),
+                                shortened.unwrap_or(s),
                                 x,
                                 y,
                                 fs,
@@ -1368,7 +1416,7 @@ pub(crate) fn paint_box_opacity(
                 } else if xf.b.abs() < 1e-5 && xf.c.abs() < 1e-5 && xf.a < 0. && xf.d < 0. {
                     (-dx, -dy, 2)
                 } else {
-                    (dx, dy, 0)
+                    (x, dy, 0)
                 };
                 let (pen, base, local) = match b.glyph_rotation {
                     Rotation::None => (tx, (ty + ascent).round(), 0),
@@ -1391,7 +1439,7 @@ pub(crate) fn paint_box_opacity(
                 let end_x = draw_run_with_fill(
                     fb,
                     &font,
-                    shortened.as_deref().unwrap_or(s),
+                    shortened.unwrap_or(s),
                     pen,
                     base,
                     fs,
@@ -1405,6 +1453,40 @@ pub(crate) fn paint_box_opacity(
                     false,
                     rotation,
                 );
+                if let Some((_, owner)) = overflow {
+                    let marker = owner.text_ellipsis.as_deref().unwrap_or_default();
+                    let face = fonts
+                        .pick(owner.font_family.as_deref(), owner.font_weight)
+                        .with_kerning(owner.kerning);
+                    // A text-overflow marker participates in ::first-line.
+                    let (r, g, b) = vlink(
+                        extras
+                            .and_then(|e| e.overflow_marker_color)
+                            .map_or(owner.color, |c| (c.r, c.g, c.b)),
+                    );
+                    draw_run_with_fill(
+                        fb,
+                        &face,
+                        marker,
+                        marker_x.unwrap_or(end_x),
+                        base,
+                        owner.font_size * scale,
+                        Color {
+                            r,
+                            g,
+                            b,
+                            a: scale_alpha(owner.color_alpha, opacity),
+                        },
+                        face.synthetic_bold(),
+                        owner.italic,
+                        owner.letter_spacing * scale,
+                        owner.word_spacing * scale,
+                        None,
+                        None,
+                        false,
+                        rotation,
+                    );
+                }
                 let run_w = (end_x - pen).max(0.0);
                 // A highlight pseudo (`::highlight(name)`/`::selection`) may carry its own underline.
                 if run_w > 0.0 {
@@ -1438,7 +1520,11 @@ pub(crate) fn paint_box_opacity(
                         line.paint(
                             fb,
                             x - b.style.underline_leading * scale,
-                            end_x.min(ellipsis_end.unwrap_or(f32::INFINITY)),
+                            end_x.min(
+                                ellipsis_end
+                                    .filter(|(_, owner)| !owner.ellipsis_rtl)
+                                    .map_or(f32::INFINITY, |(end, _)| end),
+                            ),
                             color,
                         );
                     }
@@ -1607,9 +1693,10 @@ pub(crate) fn paint_box_opacity(
                     Some(img) if transformed => paint_transformed_image(fb, xf, b, img, opacity),
                     Some(img) => {
                         let saved = fb.clip;
-                        // Replaced content clips to the inner curve even when
-                        // overflow is visible and the box has no child boxes.
-                        let corners = if radius > 0. && axis {
+                        // The UA stylesheet clips replaced content by default.
+                        // Explicit visible overflow exposes the full fitted object.
+                        let clip_object = b.style.has_overflow_clip();
+                        let corners = if clip_object && radius > 0. && axis {
                             let edge = b.dimensions.border;
                             let pad = b.dimensions.padding;
                             let inset = (edge.top + pad.top)
@@ -1624,7 +1711,9 @@ pub(crate) fn paint_box_opacity(
                         if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
                             let (x, y, w, h) = image_target(b, img, content.width, content.height);
                             target = image_rect(xf, content.x + x, content.y + y, w, h);
-                            fb.clip = Some(intersect_clip(saved, dst));
+                            if clip_object {
+                                fb.clip = Some(intersect_clip(saved, dst));
+                            }
                         }
                         let plain = opacity >= 0.999 && b.style.image_filters.is_none();
                         let reserved = plain
@@ -1740,7 +1829,7 @@ pub(crate) fn paint_box_opacity(
     let mut corners = false;
     let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
     if b.style.has_overflow_clip() && (axis || swaps_axes) {
-        let mut pb = b.dimensions.padding_box();
+        let (mut pb, clip_insets) = b.overflow_clip_geometry();
         if let Some((top, bottom)) = extras.and_then(|e| e.table_captions) {
             pb.y += top;
             pb.height = (pb.height - top - bottom).max(0.);
@@ -1764,7 +1853,7 @@ pub(crate) fn paint_box_opacity(
             .and_then(|e| e.corner_radii)
             .filter(|_| axis && round_clip)
         {
-            let e = b.dimensions.border;
+            let e = clip_insets;
             let edges = [
                 e.left.max(e.top),
                 e.right.max(e.top),
@@ -1776,11 +1865,26 @@ pub(crate) fn paint_box_opacity(
                 std::array::from_fn(|i| (radii[i] - edges[i]).max(0.) * xf.a.abs()),
             );
         } else if radius > 0. && round_clip {
-            let edges = b.dimensions.border;
+            let edges = clip_insets;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
             let scale = if axis { xf.a.abs() } else { xf.c.abs() };
             corners = fb.push_corners(r, (radius - inset) * scale);
         }
+    }
+    let track_clip = fb.clip;
+    if axis && b.style.scroll_tracks != [0; 2] {
+        // Hidden scrollbars still reduce the visible area of descendants
+        // that explicitly override inherited visibility.
+        let mut port = b.dimensions.padding_box();
+        let [x, y] = b.style.scroll_tracks.map(f32::from);
+        port.x += (-y).max(0.);
+        port.y += (-x).max(0.);
+        port.width = (port.width - y.abs()).max(0.);
+        port.height = (port.height - x.abs()).max(0.);
+        fb.clip = Some(intersect_clip(
+            track_clip,
+            xf_rect(xf, port.x, port.y, port.width, port.height),
+        ));
     }
     let grid_clip = fb.clip;
     for child in &b.children {
@@ -1808,8 +1912,16 @@ pub(crate) fn paint_box_opacity(
             sel_ranges,
             run_idx,
             line_x,
-            if b.style.overflow_clip_axes()[0] && b.style.text_ellipsis && xf.is_axis_aligned() {
-                Some(xf.apply(content.x + content.width, content.y).0)
+            if b.style.overflow_clip_axes()[0]
+                && b.style.text_ellipsis.is_some()
+                && xf.is_axis_aligned()
+            {
+                let end = if b.style.ellipsis_rtl {
+                    content.x
+                } else {
+                    content.x + content.width
+                };
+                Some((xf.apply(end, content.y).0, &b.style))
             } else if matches!(
                 b.content,
                 layout::BoxContent::Anonymous | layout::BoxContent::Inline
@@ -1834,6 +1946,57 @@ pub(crate) fn paint_box_opacity(
             false,
         );
         fb.clip = grid_clip;
+    }
+    fb.clip = track_clip;
+    let scrollbar_colors = extras.and_then(|e| e.scrollbar_colors);
+    let scrollbar_color = |index: usize, fallback: Color| {
+        scrollbar_colors.map_or(fallback, |pair| {
+            let c = pair[index];
+            Color {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: scale_alpha(c.a, opacity),
+            }
+        })
+    };
+    // The opaque classic tracks cover the scrolling contents and background.
+    if axis && b.style.visible && !offscreen && opacity > 0. && b.style.scroll_tracks != [0; 2] {
+        let p = b.dimensions.padding_box();
+        let [x, y] = b.style.scroll_tracks.map(f32::from);
+        let color = scrollbar_color(
+            1,
+            Color {
+                r: 240,
+                g: 240,
+                b: 240,
+                a: scale_alpha(255, opacity),
+            },
+        );
+        if x != 0. {
+            fb.fill_rect(
+                xf_rect(
+                    xf,
+                    p.x,
+                    if x < 0. { p.y } else { p.y + p.height - x },
+                    p.width,
+                    x.abs(),
+                ),
+                color,
+            );
+        }
+        if y != 0. {
+            fb.fill_rect(
+                xf_rect(
+                    xf,
+                    if y < 0. { p.x } else { p.x + p.width - y },
+                    p.y,
+                    y.abs(),
+                    p.height,
+                ),
+                color,
+            );
+        }
     }
     // Keep the thumb stationary relative to the scrollport, inside its
     // ancestor clips and rounded corners. Use a thin overlay at the lower
@@ -1861,12 +2024,15 @@ pub(crate) fn paint_box_opacity(
                         h: 4,
                     },
                     2.,
-                    Color {
-                        r: 128,
-                        g: 128,
-                        b: 128,
-                        a: scale_alpha(200, opacity),
-                    },
+                    scrollbar_color(
+                        0,
+                        Color {
+                            r: 128,
+                            g: 128,
+                            b: 128,
+                            a: scale_alpha(200, opacity),
+                        },
+                    ),
                 );
             }
         }

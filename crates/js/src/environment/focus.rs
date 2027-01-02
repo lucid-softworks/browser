@@ -16,7 +16,7 @@ fn fire(ctx: &mut Ctx, target: &Value, kind: &str, related: &Value) -> Js<()> {
     invoke(ctx, target, "dispatchEvent", &[e])?;
     Ok(())
 }
-fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
+pub(super) fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
     let old = if let Some(id) = focused_node() {
         call(ctx, "__nodeFor", &[Num(id as f64)])?
     } else {
@@ -26,6 +26,16 @@ fn change(ctx: &mut Ctx, next: &Value) -> Js<()> {
         return Ok(());
     }
     if old.boolean_value(ctx) {
+        let state = host_state(ctx);
+        if state
+            .doc
+            .borrow_mut()
+            .focused_scroll_control
+            .take()
+            .is_some()
+        {
+            state.bump_dom_version();
+        }
         let id = aria::receiver(ctx, &old)?;
         let reset = {
             let state = host_state(ctx);
@@ -185,7 +195,7 @@ pub(super) fn focus(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
     }
     Ok(())
 }
-fn delta(start: f64, size: f64, edge: f64, extent: f64, align: &str) -> f64 {
+pub(super) fn delta(start: f64, size: f64, edge: f64, extent: f64, align: &str) -> f64 {
     let first = start - edge;
     let last = first + size - extent;
     match align {

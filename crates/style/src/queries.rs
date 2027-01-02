@@ -313,6 +313,29 @@ pub(crate) fn container_applies(container: Option<&str>) -> bool {
     container_matches(query, &initial, &initial)
 }
 
+/// When both the containing block and the positioned box have definite
+/// dimensions, an anchored query can resolve before descendant layout.
+/// Leave intrinsic sizing and anchor-dependent insets to layout.
+pub(crate) fn definite_fit(s: &ComputedStyle, cb: &ComputedStyle) -> Option<bool> {
+    let (x, y) = (s.left?, s.top?);
+    let (mut w, mut h) = (s.width?, s.height?);
+    if s.box_sizing == BoxSizing::ContentBox {
+        w += s.padding.left + s.padding.right + s.border.left + s.border.right;
+        h += s.padding.top + s.padding.bottom + s.border.top + s.border.bottom;
+    }
+    w += s.margin.left + s.margin.right;
+    h += s.margin.top + s.margin.bottom;
+    let (mut cw, mut ch) = (cb.width?, cb.height?);
+    if cb.box_sizing == BoxSizing::ContentBox {
+        cw += cb.padding.left + cb.padding.right;
+        ch += cb.padding.top + cb.padding.bottom;
+    } else {
+        cw -= cb.border.left + cb.border.right;
+        ch -= cb.border.top + cb.border.bottom;
+    }
+    Some(x >= 0. && y >= 0. && x + w <= cw && y + h <= ch)
+}
+
 pub(crate) fn container_matches(
     query: &str,
     style: &ComputedStyle,
@@ -354,6 +377,28 @@ pub(crate) fn container_matches(
         .split(" and ")
         .all(|part| {
             let part = part.trim();
+            if let Some(inner) = part
+                .strip_prefix("anchored(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let Some((feature, value)) = inner.split_once(':') else {
+                    return false;
+                };
+                if !feature.trim().eq_ignore_ascii_case("fallback") {
+                    return false;
+                }
+                let mut current = container;
+                while let Some(c) = current {
+                    if c.anchored {
+                        return c.fallback.as_deref().unwrap_or("none") == value.trim();
+                    }
+                    if name.is_some() {
+                        break;
+                    }
+                    current = c.outer.as_deref();
+                }
+                return false;
+            }
             if let Some(inner) = part
                 .strip_prefix("style(")
                 .and_then(|s| s.strip_suffix(')'))

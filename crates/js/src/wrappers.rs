@@ -846,7 +846,22 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 {
                     let _host = environment::enter_host(ctx);
                     let (width, height, _) = device_metrics();
-                    return Ok(Value::Num(if field == "cw" { width } else { height }));
+                    let state = host_state(ctx);
+                    let gutter =
+                        crate::style_query::with_metric_styles(&state, None, |doc, styles| {
+                            doc.get(doc.root())
+                                .children
+                                .iter()
+                                .find_map(|id| styles.get(id))
+                                .map(|s| s.scrollbar_gutters(true, [false; 2]))
+                                .unwrap_or_default()
+                        });
+                    let client = if field == "cw" {
+                        width - f64::from(gutter.left + gutter.right)
+                    } else {
+                        height - f64::from(gutter.top + gutter.bottom)
+                    };
+                    return Ok(Value::Num(client.max(0.)));
                 }
                 if matches!(field, "ow" | "oh" | "sw" | "sh") {
                     let _host = environment::enter_host(ctx);
@@ -873,8 +888,8 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                                     _ => state.doc_height.get().max(h),
                                 }
                                 .round();
-                                // Keep the existing document/body fallback for zero sizes.
-                                if size != 0. {
+                                // A laid-out empty body has a real zero offset height.
+                                if offset || size != 0. {
                                     return Ok(Value::Num(size as f64));
                                 }
                             }

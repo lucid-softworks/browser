@@ -1,6 +1,16 @@
 use crate::*;
 use std::collections::HashMap;
 
+/// Lines are counted across normal-flow descendants in the same block
+/// formatting context. Independent formatting contexts have their own count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineClamp {
+    pub owner: dom::NodeId,
+    pub remaining: u32,
+    pub end: Option<f32>,
+    pub more: bool,
+}
+
 // Visible computes to auto alongside a scrollable axis, but clip
 // retains a content-based automatic minimum on its own axis.
 pub(crate) fn scrollable_axis(s: &style::ComputedStyle, axis: &str) -> bool {
@@ -27,8 +37,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) measuring_cyclic_padding: bool,
     /// Logical axes for anonymous line boxes and out-of-flow static positions.
     pub(crate) parent_flow: (style::WritingMode, style::Direction),
-    /// Line limit for an anonymous run split off by positioned siblings.
-    pub(crate) parent_line_clamp: Option<u32>,
+    pub(crate) clamp: Option<LineClamp>,
     /// A vertical shrink-to-fit float can inherit a min-content constraint.
     pub(crate) min_content_height: bool,
     pub(crate) positioned: Rect,
@@ -75,7 +84,7 @@ impl Ctx<'_> {
             if cs.position != style::Position::Static || captures_fixed(cs) {
                 self.positioned_flow = self.parent_flow;
             }
-            self.parent_line_clamp = cs.line_clamp;
+            self.clamp = None;
             self.min_content_height = cs.writing_mode != style::WritingMode::HorizontalTb
                 && (cs
                     .extra_properties
@@ -167,6 +176,24 @@ pub(crate) fn style_of<'a>(
             | GeneratedPseudo::BeforeImage(..)
             | GeneratedPseudo::AfterImage(..),
         ) => None,
+        Some(GeneratedPseudo::ScrollButton(id, index)) => {
+            styles.get(&id)?.scroll_buttons.as_ref()?[index].as_deref()
+        }
+        Some(GeneratedPseudo::ScrollMarkerGroup(id)) => styles.get(&id)?.marker_group.as_deref(),
+        Some(GeneratedPseudo::ColumnMarker(id, _, current)) => {
+            let styles = styles.get(&id)?.column_markers.as_ref()?;
+            styles[usize::from(current)]
+                .as_deref()
+                .or(styles[0].as_deref())
+        }
+        Some(GeneratedPseudo::ScrollMarker(id, current)) => {
+            let s = styles.get(&id)?;
+            if current {
+                s.current_marker.as_deref().or(s.scroll_marker.as_deref())
+            } else {
+                s.scroll_marker.as_deref()
+            }
+        }
         Some(GeneratedPseudo::Element(id)) => styles.get(&id),
         Some(GeneratedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
         Some(GeneratedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
@@ -482,8 +509,11 @@ pub(crate) fn text_indent_of(
 /// Paint containment clips to the padding edge without making the element
 /// a scroll container. Both the content and strict shorthands include paint.
 pub(crate) fn contains_paint(cs: &style::ComputedStyle) -> bool {
-    cs.extra_properties.get("contain").is_some_and(|v| {
-        v.split_ascii_whitespace()
-            .any(|t| matches!(t, "content" | "strict" | "paint"))
-    })
+    cs.extra_properties
+        .get("content-visibility")
+        .is_some_and(|v| matches!(v.as_str(), "auto" | "hidden"))
+        || cs.extra_properties.get("contain").is_some_and(|v| {
+            v.split_ascii_whitespace()
+                .any(|t| matches!(t, "content" | "strict" | "paint"))
+        })
 }

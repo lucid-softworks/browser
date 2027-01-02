@@ -154,7 +154,7 @@ pub(crate) fn quote_pairs(raw: &str) -> Option<Vec<(String, String)>> {
     (!pairs.is_empty()).then_some(pairs)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct GeneratedContent {
     counters: Vec<(String, i32)>,
     quote_depth: usize,
@@ -316,6 +316,18 @@ impl GeneratedContent {
                 self.counters
                     .push(("list-item".into(), first.saturating_sub(1)));
             }
+            if let Some(buttons) = &mut s.scroll_buttons {
+                for button in buttons.iter_mut() {
+                    self.pseudo(button.as_deref_mut(), child_start);
+                }
+            }
+            // Resolve the alternate style from the same counter snapshot.
+            // Only one marker exists in the generated tree.
+            if s.current_marker.is_some() {
+                self.clone()
+                    .pseudo(s.current_marker.as_deref_mut(), child_start);
+            }
+            self.pseudo(s.scroll_marker.as_deref_mut(), child_start);
             self.pseudo(s.before.as_deref_mut(), child_start);
             child_start
         } else {
@@ -330,6 +342,29 @@ impl GeneratedContent {
             self.pseudo(s.after.as_deref_mut(), child_start);
         }
         self.counters.truncate(child_start);
+    }
+}
+
+impl ComputedStyle {
+    /// Column count is known only after fragmentation. Resolve markers in
+    /// fragment order, sharing the originating element's counter scope.
+    pub fn column_marker_styles(
+        &self,
+        count: usize,
+        selected: usize,
+    ) -> impl Iterator<Item = (usize, ComputedStyle)> + '_ {
+        let mut state = GeneratedContent::default();
+        state.apply(self, 0);
+        let start = state.counters.len();
+        (0..count).filter_map(move |index| {
+            let markers = self.column_markers.as_deref()?;
+            let mut marker = markers[usize::from(index == selected)]
+                .as_deref()
+                .or(markers[0].as_deref())?
+                .clone();
+            state.pseudo(Some(&mut marker), start);
+            Some((index, marker))
+        })
     }
 }
 
@@ -431,10 +466,13 @@ fn format_value(mut value: i32, kind: Option<&String>) -> String {
 }
 
 pub(crate) fn resolve(doc: &dom::Document, styles: &mut HashMap<dom::NodeId, ComputedStyle>) {
-    if styles
-        .values()
-        .any(|s| s.before.is_some() || s.after.is_some())
-    {
+    if styles.values().any(|s| {
+        s.before.is_some()
+            || s.after.is_some()
+            || s.scroll_buttons.is_some()
+            || s.scroll_marker.is_some()
+            || s.current_marker.is_some()
+    }) {
         GeneratedContent::default().visit(doc, styles, doc.root(), 0);
     }
 }

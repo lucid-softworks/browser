@@ -123,6 +123,20 @@ pub(crate) fn cascade_document(
         &index,
         &mut out,
     );
+    // Group membership depends on the computed scroll-target-group value.
+    if let Some(snapshot) = crate::overflow::with_link_states(doc, &out) {
+        out.clear();
+        cascade_node(
+            &snapshot,
+            snapshot.root(),
+            PathFilter::default(),
+            &initial,
+            &initial_vars,
+            false,
+            &index,
+            &mut out,
+        );
+    }
     if forced_colors_active() {
         apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
     }
@@ -2076,6 +2090,7 @@ pub(crate) fn compute_element_style<'a>(
         clip_rect: None,
         extra_properties: parent.extra_properties.clone(),
         position_tries: None,
+        anchored_fallback: None,
         custom_props: empty_vars(),
         direction: parent.direction, // inherited
         text_orientation: parent.text_orientation,
@@ -2174,6 +2189,11 @@ pub(crate) fn compute_element_style<'a>(
                 .is_some_and(|v| v != "normal")
         {
             Some(Arc::new(QueryContainer {
+                anchored: parent
+                    .extra_properties
+                    .get("container-type")
+                    .is_some_and(|s| s == "anchored"),
+                fallback: parent.anchored_fallback.clone(),
                 names: parent
                     .extra_properties
                     .get("container-name")
@@ -2318,12 +2338,21 @@ pub(crate) fn compute_element_style<'a>(
         generated_images: Box::default(),
         placeholder_color: None,
         first_line_height: None,
+        first_line_font: None,
         first_line_color: None,
         first_line_background: None,
         first_line_align: VerticalAlign::Baseline,
         first_letter: None,
         modal_backdrop: None,
+        fullscreen: false,
+        absolute_backdrop: false,
         before: None,
+        scroll_buttons: None,
+        marker_group: None,
+        scroll_marker: None,
+        current_marker: None,
+        column_snap_align: None,
+        column_markers: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
         color_scheme: parent.color_scheme,
@@ -2336,6 +2365,8 @@ pub(crate) fn compute_element_style<'a>(
             && !matches!(
                 name.as_str(),
                 "filter"
+                    | "continue"
+                    | "max-lines"
                     | "break-inside"
                     | "min-width"
                     | "table-layout"
@@ -2351,6 +2382,7 @@ pub(crate) fn compute_element_style<'a>(
                     | "grid-lanes-direction"
                     | "grid-lanes-pack"
                     | "background-origin"
+                    | "scroll-snap-align"
                     | "scrollbar-width"
                     | "backdrop-filter"
                     | "background-clip"
@@ -2380,6 +2412,11 @@ pub(crate) fn compute_element_style<'a>(
                     | "border-bottom-left-radius"
                     | "border-bottom-right-radius"
                     | "object-position"
+                    | "scroll-axis-lock"
+                    | "scroll-marker-group"
+                    | "scroll-target-group"
+                    | "overflow-clip-margin"
+                    | "scrollbar-gutter"
                     | "text-overflow"
                     | "text-decoration-line"
                     | "unicode-bidi"
@@ -2475,6 +2512,13 @@ pub(crate) fn compute_element_style<'a>(
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
+    let mut button_matches = Vec::new();
+    let mut group_matches = Vec::new();
+    let mut marker_matches = Vec::new();
+    let mut current_matches = Vec::new();
+    let mut column_matches = Vec::new();
+    let mut column_markers = Vec::new();
+    let mut current_columns = Vec::new();
     let mut backdrop_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_line_matches = Vec::new();
@@ -2498,6 +2542,35 @@ pub(crate) fn compute_element_style<'a>(
             index.rules[entry.order].base_url.as_deref(),
         );
         match &entry.compiled.pseudo_element {
+            Some(PseudoElement::Other(key)) if key.starts_with("scroll-button(") => {
+                button_matches.push((key.clone(), rule));
+            }
+            Some(PseudoElement::Other(key))
+                if key.starts_with("scroll-marker-group:")
+                    && crate::overflow::control_state(doc, node_id, &style, key) =>
+            {
+                group_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key))
+                if key.starts_with("scroll-marker:")
+                    && crate::overflow::control_state(doc, node_id, &style, key) =>
+            {
+                marker_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "scroll-marker-group" => {
+                group_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "column" => column_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "column::scroll-marker" => {
+                column_markers.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "column::scroll-marker:target-current" => {
+                current_columns.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "scroll-marker" => marker_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "scroll-marker:target-current" => {
+                current_matches.push(rule)
+            }
             Some(PseudoElement::Before) => before_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "backdrop" => backdrop_matches.push(rule),
             Some(PseudoElement::After) => after_matches.push(rule),
@@ -2946,6 +3019,7 @@ pub(crate) fn compute_element_style<'a>(
             vw: vw.into(),
             vh: vh.into(),
             ch: None,
+            lh: None,
         };
         REGISTERED_PROPERTIES.with(|c| {
             for rule in c.borrow().iter() {
@@ -3062,6 +3136,8 @@ pub(crate) fn compute_element_style<'a>(
     // declarations for replay, in cascade order, with their original URL bases.
     let mut important_decls = Vec::new();
     let mut scroll_padding = Vec::new();
+    // A size in lh depends on the final line height, including a later font shorthand.
+    let mut line_relative_sizes = Vec::new();
     let mut apply = |style: &mut ComputedStyle,
                      prop: &str,
                      val: &str,
@@ -3115,6 +3191,19 @@ pub(crate) fn compute_element_style<'a>(
             && resolved.trim().parse::<f32>().is_ok_and(|v| v != 0.)
         {
             return;
+        }
+        if matches!(
+            prop,
+            "height" | "width" | "min-height" | "max-height" | "min-width" | "max-width"
+        ) {
+            line_relative_sizes.retain(|(key, _): &(String, String)| key != prop);
+            if resolved.contains("lh")
+                && crate::math::compute(&resolved, crate::math::Metrics::current(style.font_size))
+                    .is_some()
+            {
+                line_relative_sizes.push((prop.to_owned(), resolved.into_owned()));
+                return;
+            }
         }
         if prop.starts_with("scroll-padding") || prop.starts_with("scroll-margin") {
             // Logical edges need the final writing mode and direction.
@@ -3193,6 +3282,25 @@ pub(crate) fn compute_element_style<'a>(
             apply(&mut style, prop, value, None, false);
         }
     }
+    for (prop, value) in line_relative_sizes {
+        let metrics = crate::math::Metrics {
+            lh: style.line_height.map(f64::from),
+            ..crate::math::Metrics::current(style.font_size)
+        };
+        let Some(length) = crate::math::compute(&value, metrics) else {
+            continue;
+        };
+        let color = style.color;
+        apply_declaration(
+            &mut style,
+            &prop,
+            &length,
+            parent,
+            color,
+            inherited_color,
+            None,
+        );
+    }
     for (name, sample) in grid_effects
         .iter()
         .map(|(name, sample)| (name, sample))
@@ -3226,6 +3334,14 @@ pub(crate) fn compute_element_style<'a>(
 
     if let Some(names) = style.extra_properties.get("position-try-fallbacks") {
         let mut candidates = Vec::new();
+        let mut fallback = None;
+        let evaluate = style
+            .extra_properties
+            .get("container-type")
+            .is_some_and(|s| s == "anchored")
+            && style.position == Position::Absolute
+            && parent.position != Position::Static
+            && crate::queries::definite_fit(&style, parent) == Some(false);
         for rule in names
             .split(',')
             .filter_map(|name| index.position_tries.get(name.trim()))
@@ -3246,8 +3362,15 @@ pub(crate) fn compute_element_style<'a>(
                     );
                 }
             }
+            if evaluate
+                && fallback.is_none()
+                && crate::queries::definite_fit(&candidate, parent) == Some(true)
+            {
+                fallback = Some(Arc::from(rule.name.as_str()));
+            }
             candidates.push(candidate);
         }
+        style.anchored_fallback = fallback;
         if !candidates.is_empty() {
             style.position_tries = Some(candidates.into());
         }
@@ -3375,19 +3498,33 @@ pub(crate) fn compute_element_style<'a>(
             style.display = Display::None;
         }
     }
+    // Legacy clamping only applies to a vertically oriented legacy box.
+    let legacy_box = matches!(
+        style.display_detail,
+        Some("-webkit-box" | "-webkit-inline-box")
+    ) && style
+        .extra_properties
+        .get("-webkit-box-orient")
+        .is_some_and(|v| v == "vertical");
+    if let Some(mode) = style.extra_properties.get("continue") {
+        if matches!(mode.as_str(), "collapse" | "discard")
+            || (mode == "-webkit-legacy" && legacy_box)
+        {
+            style.line_clamp = style
+                .extra_properties
+                .get("max-lines")
+                .and_then(|v| v.split_ascii_whitespace().next()?.parse().ok());
+        }
+    }
     // Vertical legacy boxes with line clamping use a single inline formatting
     // context. An anonymous flex item would lose the parent's line limit.
-    if style.line_clamp.is_some()
-        && style
-            .extra_properties
-            .get("-webkit-box-orient")
-            .is_some_and(|v| v == "vertical")
-    {
-        match style.display_detail {
-            Some("-webkit-box") => style.display = Display::Block,
-            Some("-webkit-inline-box") => style.display = Display::InlineBlock,
-            _ => {}
-        }
+    if legacy_box && (style.line_clamp.is_some() || style.auto_line_clamp()) {
+        let display = if style.display_detail == Some("-webkit-box") {
+            "flow-root"
+        } else {
+            "inline-block"
+        };
+        style.set_display(display, parent);
     }
     style.static_position_block = matches!(
         style.display,
@@ -3454,6 +3591,111 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
+    if style
+        .extra_properties
+        .get("scroll-marker-group")
+        .is_some_and(|v| v != "none")
+    {
+        static GROUP: std::sync::LazyLock<Vec<(String, String)>> =
+            std::sync::LazyLock::new(|| vec![("display".into(), "block".into())]);
+        group_matches.push((0, 0, 0, GROUP.as_slice(), None));
+        style.marker_group = cascade_pseudo(&style, None, &group_matches, &vars);
+        // Scroll marker groups establish independent layout and size
+        // containment even when the author sets contain:none.
+        if let Some(group) = &mut style.marker_group {
+            group.contain_width = true;
+            group.contain_height = true;
+            group
+                .extra_properties
+                .insert("contain".into(), "size layout".into());
+        }
+    }
+    static LINK: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        vec![
+            ("color".into(), "#0000ee".into()),
+            ("text-decoration".into(), "underline".into()),
+        ]
+    });
+    if !marker_matches.is_empty() || !current_matches.is_empty() {
+        marker_matches.push((0, 0, 0, LINK.as_slice(), None));
+    }
+    if !column_matches.is_empty() {
+        style.column_snap_align = cascade_pseudo(&style, None, &column_matches, &vars)
+            .and_then(|mut cs| cs.extra_properties.remove("scroll-snap-align"))
+            .map(Into::into);
+    }
+    if !column_markers.is_empty() || !current_columns.is_empty() {
+        column_markers.push((0, 0, 0, LINK.as_slice(), None));
+        let base = cascade_pseudo(&style, Some(el), &column_markers, &vars);
+        let active = if current_columns.is_empty() {
+            None
+        } else {
+            current_columns.extend(column_markers);
+            cascade_pseudo(&style, Some(el), &current_columns, &vars)
+        };
+        style.column_markers = Some(Box::new([base, active]));
+    }
+    style.scroll_marker = cascade_pseudo(&style, Some(el), &marker_matches, &vars);
+    if !current_matches.is_empty() {
+        current_matches.extend(marker_matches);
+        style.current_marker = cascade_pseudo(&style, Some(el), &current_matches, &vars);
+    }
+    if !button_matches.is_empty() {
+        // These are siblings of the scroller in logical tree order. Button
+        // defaults enter at UA origin, below any author declarations.
+        static DEFAULTS: std::sync::LazyLock<Vec<(String, String)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    ("display", "inline-block"),
+                    ("box-sizing", "border-box"),
+                    ("border", "1px solid #767676"),
+                    ("padding", "2px 8px"),
+                    ("font-size", "13.3333px"),
+                    ("font-family", "Arial"),
+                    ("line-height", "normal"),
+                    ("color", "black"),
+                    ("background-color", "#efefef"),
+                    ("text-align", "center"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+            });
+        let buttons = crate::overflow::BUTTONS.map(|direction| {
+            let mut matches = vec![(0, 0, 0, DEFAULTS.as_slice(), None)];
+            for (key, rule) in &button_matches {
+                let (selector, state) = key.split_once(':').unwrap_or((key.as_str(), ""));
+                if !crate::overflow::same_pseudo(&style, selector, direction) {
+                    continue;
+                }
+                let enabled = doc
+                    .scroll_button_enabled
+                    .get(&node_id)
+                    .and_then(|flags| {
+                        crate::overflow::BUTTONS
+                            .iter()
+                            .position(|&d| d == direction)
+                            .map(|i| flags[i])
+                    })
+                    .unwrap_or_else(|| style.overflow_scrollport && direction.ends_with("-end)"));
+                if state.is_empty()
+                    || crate::overflow::control_state(doc, node_id, &style, key)
+                    || state == if enabled { "enabled" } else { "disabled" }
+                {
+                    matches.push(*rule);
+                }
+            }
+            if matches.len() == 1 {
+                return None;
+            }
+            let mut button = cascade_pseudo(&style, Some(el), &matches, &vars)?;
+            blockify_item(parent.display, &mut button);
+            Some(button)
+        });
+        if buttons.iter().any(Option::is_some) {
+            style.scroll_buttons = Some(Box::new(buttons));
+        }
+    }
     style.before = cascade_pseudo(&style, Some(el), &before_matches, &vars);
     style.after = cascade_pseudo(&style, Some(el), &after_matches, &vars);
     if matches!(
@@ -3462,6 +3704,19 @@ pub(crate) fn compute_element_style<'a>(
     ) {
         if let Some(line) = cascade_pseudo(&style, None, &first_line_matches, &vars) {
             style.first_line_height = line.line_height;
+            if line.font_size != style.font_size
+                || line.font_weight != style.font_weight
+                || line.italic != style.italic
+                || line.font_family != style.font_family
+            {
+                style.first_line_font = Some(Arc::new(crate::FirstLineFont {
+                    size: line.font_size,
+                    weight: line.font_weight,
+                    italic: line.italic,
+                    height: line.line_height,
+                    family: line.font_family.clone(),
+                }));
+            }
             style.first_line_align = line.vertical_align;
             style.first_line_background = line.background_color.map(|(r, g, b)| Rgba {
                 r,
@@ -3480,9 +3735,13 @@ pub(crate) fn compute_element_style<'a>(
         style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
     }
 
-    if doc.modal_dialogs.contains(&node_id) {
+    style.fullscreen = doc.fullscreen_element == Some(node_id);
+    if style.fullscreen || doc.modal_dialogs.contains(&node_id) {
         let backdrop = cascade_pseudo(&style, None, &backdrop_matches, &vars);
-        let color = backdrop.and_then(|s| {
+        style.absolute_backdrop = backdrop
+            .as_ref()
+            .is_some_and(|s| s.position == Position::Absolute);
+        let color = backdrop.filter(|s| !s.display_none).and_then(|s| {
             let (r, g, b) = s.background_color?;
             Some(Rgba {
                 r,
@@ -3556,6 +3815,20 @@ fn resolve_percentage_spacing(style: &mut ComputedStyle) {
 /// custom properties, but must not repaint the originating background.
 fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     let mut ps = element_style.clone();
+    ps.scroll_buttons = None;
+    ps.marker_group = None;
+    ps.scroll_marker = None;
+    ps.current_marker = None;
+    ps.column_snap_align = None;
+    ps.column_markers = None;
+    ps.extra_properties.remove("scroll-snap-align");
+    ps.column_count = None;
+    ps.column_width = None;
+    ps.column_span_all = false;
+    ps.contain_height = false;
+    ps.contain_width = false;
+    ps.extra_properties.remove("contain");
+    ps.extra_properties.remove("scroll-marker-group");
     ps.background_color = None;
     ps.background_alpha = 255;
     ps.bg_is_currentcolor = false;
@@ -3643,6 +3916,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
     ps.extra_properties.remove("counter-reset");
     ps.extra_properties.remove("counter-increment");
     ps.first_line_height = None;
+    ps.first_line_font = None;
     ps.first_line_color = None;
     ps.first_line_background = None;
     ps.first_line_align = VerticalAlign::Baseline;
@@ -3777,7 +4051,12 @@ pub fn compute_pseudo_style(
     // equals the requested key. Mirror `cascade_node`'s bucketed lookup.
     let mut matches: Vec<(u8, u32, usize, &[(String, String)], Option<&str>)> = Vec::new();
     for entry in candidate_entries(&index, &el) {
-        if !matches!(&entry.compiled.pseudo_element, Some(pe) if pe.key() == pseudo_key) {
+        if !matches!(&entry.compiled.pseudo_element, Some(pe) if {
+            let key=pe.key();
+            crate::overflow::same_pseudo(element_style,&key,pseudo_key) ||
+               (crate::overflow::control_state(doc,node_id,element_style,&key) &&
+                crate::overflow::same_pseudo(element_style,key.split(':').next().unwrap_or_default(),pseudo_key))
+        }) {
             continue;
         }
         if !index.matches(doc, node_id, entry) {
