@@ -17,7 +17,7 @@ macro_rules! script_faces {
                 },)+
                 _ => return None,
             };
-            face.base.has_glyph(ch).then_some(face)
+            (face.lookup_glyph_index(ch) != 0).then_some(face)
         }
 
         #[test]

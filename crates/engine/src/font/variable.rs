@@ -2,13 +2,14 @@
 use paint::GlyphBitmap;
 use swash::{
     scale::{Render, ScaleContext, Source},
-    CacheKey, FontRef,
+    CacheKey, Charmap, FontRef,
 };
 
 pub(super) struct OutlineFont {
     bytes: std::borrow::Cow<'static, [u8]>,
     key: CacheKey,
     offset: u32,
+    charmap: swash::proxy::CharmapProxy,
 }
 
 /// Cache only the last face in this run. A different Unicode subset can
@@ -29,6 +30,7 @@ impl OutlineFont {
         Some(Self {
             key: font.key,
             offset: font.offset,
+            charmap: Charmap::from_font(&font).proxy(),
             bytes,
         })
     }
@@ -48,7 +50,7 @@ impl OutlineFont {
             )))
             .expect("bundled Noto Sans CJK")
         });
-        let id = font.font_ref().charmap().map(ch);
+        let id = font.glyph_index(ch);
         (id != 0).then_some((font, id))
     }
 
@@ -58,6 +60,57 @@ impl OutlineFont {
             key: self.key,
             offset: self.offset,
         }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn glyph_index(&self, ch: char) -> u16 {
+        let id = self.charmap.materialize(&self.font_ref()).map(ch);
+        if id != 0 || u32::from(ch) > 0xff {
+            return id;
+        }
+        self.legacy_glyph_index(ch).unwrap_or(0)
+    }
+
+    /// Control characters can be mapped only by an old byte-encoded table, which fontdue merges
+    /// with the Unicode one.
+    fn legacy_glyph_index(&self, ch: char) -> Option<u16> {
+        use skrifa::raw::{tables::cmap::CmapSubtable, TableProvider};
+        let font = skrifa::FontRef::from_index(&self.bytes, 0).ok()?;
+        let cmap = font.cmap().ok()?;
+        cmap.encoding_records()
+            .iter()
+            .filter_map(|record| record.subtable(cmap.offset_data()).ok())
+            .find_map(|table| match table {
+                CmapSubtable::Format0(table) => {
+                    let id = *table.glyph_id_array().get(ch as usize)?;
+                    (id != 0).then_some(id.into())
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn has_kern_table(&self) -> bool {
+        skrifa::FontRef::from_index(&self.bytes, 0)
+            .is_ok_and(|font| font.table_data(skrifa::Tag::new(b"kern")).is_some())
+    }
+
+    pub(super) fn glyph_bounds(&self, id: u16, px: f32) -> Option<fontdue::OutlineBounds> {
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::from_index(&self.bytes, 0).ok()?;
+        let size = skrifa::instance::Size::new(px);
+        let metrics = font.glyph_metrics(size, skrifa::instance::LocationRef::default());
+        metrics.advance_width(id.into())?;
+        // Spaces have an advance and no outline.
+        let b = metrics.bounds(id.into()).unwrap_or_default();
+        Some(fontdue::OutlineBounds {
+            xmin: b.x_min,
+            ymin: b.y_min,
+            width: b.x_max - b.x_min,
+            height: b.y_max - b.y_min,
+        })
     }
 
     pub(super) fn has_weight_axis(&self) -> bool {
