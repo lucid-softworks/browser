@@ -3026,6 +3026,15 @@ pub(crate) fn layout_grid(
         && !cs.width_min_content
         && !subgrid[0]
         && !cs.contain_width;
+    let baseline_flex = flexible
+        && !cs.grid_lanes
+        && x_baselines.iter().any(Option::is_some)
+        && cs.display == style::Display::InlineGrid
+        && cs.width.is_none()
+        && cs.width_pct.is_none()
+        && !cs.width_min_content
+        && !subgrid[0]
+        && !cs.contain_width;
     let mut intrinsic_fraction = 0f32;
     let mut transferred_columns = false;
     // Collect each item's contribution once, after placement has created
@@ -3041,7 +3050,7 @@ pub(crate) fn layout_grid(
         let shim = x_baselines[p.idx]
             .filter(|_| !column_lanes || num_cols == 1)
             .map_or(0., |(col, side, offset, _)| x_groups[col][side] - offset);
-        if implicit_flex {
+        if implicit_flex && !baseline_flex {
             if let Fr(f) | MinFr(_, f) | MaxContentFr(f) = track {
                 let item = &boxx.children[p.idx];
                 let m = item.dimensions.margin;
@@ -3059,6 +3068,7 @@ pub(crate) fn layout_grid(
             .0
             .is_none();
         if !unplaced
+            && !(baseline_flex && matches!(track, MinFr(..)))
             && !matches!(
                 track,
                 Auto | AutoCapped(_)
@@ -3306,6 +3316,7 @@ pub(crate) fn layout_grid(
                 | MinAuto(_)
                 | FitContent(_)
         ) || track == Auto
+            || (baseline_flex && matches!(track, MinFr(..)))
             || (matches!(track, Fr(_))
                 && (cs.display == style::Display::InlineGrid || cs.float != style::Float::None))
         {
@@ -3792,9 +3803,12 @@ pub(crate) fn layout_grid(
         // A spanning subgrid contributes through its individual
         // descendants. Recompute the indefinite flex fraction once
         // their max-content contributions have reached each track.
-        if shared_columns {
+        if shared_columns || baseline_flex {
             for (track, width) in col_tracks.iter().zip(&maxima) {
-                if let style::TrackSize::Fr(f) | style::TrackSize::MaxContentFr(f) = track {
+                if let style::TrackSize::Fr(f)
+                | style::TrackSize::MaxContentFr(f)
+                | style::TrackSize::MinFr(_, f) = track
+                {
                     if *f > 0. {
                         intrinsic_fraction = intrinsic_fraction.max(width / f.max(1.));
                     }
@@ -3816,11 +3830,11 @@ pub(crate) fn layout_grid(
                 }
                 style::TrackSize::MinIntrinsic(floor) => Some(minima[i].max(*floor)),
                 style::TrackSize::Fr(f) | style::TrackSize::MaxContentFr(f)
-                    if implicit_flex || shared_columns =>
+                    if implicit_flex || shared_columns || baseline_flex =>
                 {
                     Some(minima[i].max(intrinsic_fraction * f))
                 }
-                style::TrackSize::MinFr(min, f) if implicit_flex => {
+                style::TrackSize::MinFr(min, f) if implicit_flex || baseline_flex => {
                     Some(min.max(intrinsic_fraction * f))
                 }
                 _ => None,
