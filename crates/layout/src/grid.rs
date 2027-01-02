@@ -3311,6 +3311,7 @@ pub(crate) fn layout_grid(
     }
     // Distribute only the unmet part of a spanning contribution, in
     // increasing span order. Flexible tracks have their own sizing phase.
+    let mut flex_spans = Vec::new();
     let mut spanning: Vec<_> = placed
         .iter()
         .filter(|p| p.col_span > 1 && p.lane.is_none())
@@ -3366,16 +3367,11 @@ pub(crate) fn layout_grid(
                         _ => item_min_width(child, styles)
                             .max(d.border.left + d.border.right + d.padding.left + d.padding.right),
                     };
-                    let mut plan = initial_min[range.clone()].to_vec();
-                    distribute_flex_minimum(
-                        tracks,
-                        &mut plan,
+                    flex_spans.push((
+                        range,
                         min + d.margin.left + d.margin.right
                             - cs.column_gap * gap_count(tracks) as f32,
-                    );
-                    for (i, &value) in range.zip(&plan) {
-                        minima[i] = minima[i].max(value);
-                    }
+                    ));
                     continue;
                 }
                 if tracks.iter().all(|t| matches!(t, AutoCapped(_))) {
@@ -3506,6 +3502,7 @@ pub(crate) fn layout_grid(
             }
         }
     }
+    apply_flex_spans(&col_tracks, &mut minima, flex_spans);
     // The packing pass now knows the block size of orthogonal text
     // wrapped at a definite height. Include any extra lines in the
     // shrink-to-fit width, without feeding percentage items back into it.
@@ -5974,6 +5971,39 @@ fn distribute_capped_minimum(tracks: &[style::TrackSize], sizes: &mut [f32], pre
     }
 }
 
+/// Spans across flexible tracks form a single group, independent of
+/// span length. They all start from the bases established by the
+/// intrinsic tracks and the items that cross no flexible tracks.
+fn apply_flex_spans(
+    tracks: &[style::TrackSize],
+    bases: &mut [f32],
+    spans: Vec<(std::ops::Range<usize>, f32)>,
+) {
+    if spans.is_empty() {
+        return;
+    }
+    // Single-track flex contributions are part of this same group.
+    // Retain them as planned increases, not as pre-existing bases.
+    let mut initial = bases.to_vec();
+    for (track, size) in tracks.iter().zip(&mut initial) {
+        if matches!(
+            track,
+            style::TrackSize::Fr(_) | style::TrackSize::MaxContentFr(_)
+        ) {
+            *size = 0.;
+        }
+    }
+    let mut plan = Vec::new();
+    for (range, minimum) in spans {
+        plan.clear();
+        plan.extend_from_slice(&initial[range.clone()]);
+        distribute_flex_minimum(&tracks[range.clone()], &mut plan, minimum);
+        for (base, &value) in bases[range].iter_mut().zip(&plan) {
+            *base = base.max(value);
+        }
+    }
+}
+
 /// A multi-track item crossing a flexible track has no automatic content
 /// minimum. Share its explicit minimum among flexible tracks with intrinsic
 /// minima, reserving other tracks' bases first. Zero factors share equally
@@ -6522,6 +6552,7 @@ pub(crate) fn resolve_row_heights(
     let mut growth_limits = vec![0f32; num];
     let mut content_rows = vec![0.0f32; num];
     let mut spanning = Vec::new();
+    let mut flex_spans = Vec::new();
     for &(r, span, idx) in placed {
         if r < num {
             let child = &boxx.children[idx];
@@ -6868,26 +6899,14 @@ pub(crate) fn resolve_row_heights(
                     });
                     placement_to_cell(placement, num).0.is_none()
                 });
-                if any_lane && minimum > 0. {
-                    let initial = content_rows.clone();
-                    let mut plan = vec![0.; span];
-                    for start in 0..=num - span {
+                if minimum > 0. {
+                    let starts = if any_lane { 0..=num - span } else { r..=r };
+                    for start in starts {
                         let range = start..start + span;
-                        if tracks[range.clone()].contains(&style::TrackSize::Collapsed) {
-                            continue;
-                        }
-                        plan.copy_from_slice(&initial[range.clone()]);
-                        distribute_flex_minimum(&tracks[range.clone()], &mut plan, minimum);
-                        for (i, &value) in range.zip(&plan) {
-                            content_rows[i] = content_rows[i].max(value);
+                        if !tracks[range.clone()].contains(&style::TrackSize::Collapsed) {
+                            flex_spans.push((range, minimum));
                         }
                     }
-                } else {
-                    distribute_flex_minimum(
-                        &tracks[r..r + span],
-                        &mut content_rows[r..r + span],
-                        minimum,
-                    );
                 }
             } else if span > 1 {
                 let automatic = lane_rows.is_some_and(|grid| {
@@ -6932,9 +6951,6 @@ pub(crate) fn resolve_row_heights(
             *size = size.max(*min);
         }
     }
-    // Single-row contributions establish finite growth limits. Tracks
-    // without a limit can absorb the deficit before any limit is exceeded.
-    let single_rows = content_rows.clone();
     spanning.sort_by_key(|&(span, _, _)| span);
     // Items of equal span plan their increases against the same bases.
     // Only the greatest requested increase per track carries forward.
@@ -6987,24 +7003,23 @@ pub(crate) fn resolve_row_heights(
                 total += weight(track);
             }
             if deficit > 0. && total > 0. {
-                let limits = &single_rows[range.clone()];
+                // All shorter spans have established growth limits.
+                // Rows untouched by earlier groups can still grow freely.
                 let unbounded = !flex
                     && rows
                         .iter()
-                        .zip(limits)
+                        .zip(sizes)
                         .any(|(t, limit)| *limit == 0. && weight(t) > 0.);
                 if unbounded {
                     total = rows
                         .iter()
-                        .zip(limits)
+                        .zip(sizes)
                         .filter(|(_, limit)| **limit == 0.)
                         .map(|(t, _)| weight(t))
                         .sum();
                 }
-                for (((track, size), limit), target) in
-                    rows.iter().zip(sizes).zip(limits).zip(&mut planned[range])
-                {
-                    if unbounded && *limit > 0. {
+                for ((track, size), target) in rows.iter().zip(sizes).zip(&mut planned[range]) {
+                    if unbounded && *size > 0. {
                         continue;
                     }
                     *target = target.max(*size + deficit * weight(track) / total);
@@ -7013,6 +7028,7 @@ pub(crate) fn resolve_row_heights(
         }
         content_rows = planned;
     }
+    apply_flex_spans(tracks, &mut content_rows, flex_spans);
 
     if let Some(ch) = container_h {
         let measured: Vec<_> = tracks
@@ -7387,6 +7403,21 @@ mod track_tests {
         assert_eq!(bases, [10., 26.]);
         super::distribute_capped_minimum(&tracks, &mut bases, 48.);
         assert_eq!(bases, [14., 34.]);
+    }
+
+    #[test]
+    fn overlapping_flex_spans_plan_from_common_intrinsic_bases() {
+        use style::TrackSize::{Auto, Fr};
+        let mut bases = [0., 50., 0.];
+        super::apply_flex_spans(
+            &[Fr(1.), Auto, Fr(2.)],
+            &mut bases,
+            vec![(0..2, 80.), (0..3, 110.)],
+        );
+        assert_eq!(bases, [30., 50., 40.]);
+        let mut bases = [60., 0., 0.];
+        super::apply_flex_spans(&[Fr(1.); 3], &mut bases, vec![(0..3, 150.)]);
+        assert_eq!(bases, [60., 50., 50.]);
     }
 
     #[test]

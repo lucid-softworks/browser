@@ -10470,6 +10470,34 @@ mod tests {
     }
 
     #[test]
+    fn longer_row_spans_grow_rows_not_already_sized_by_shorter_spans() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-rows:repeat(4,auto)",
+        );
+        for (span, height) in [(3, 240), (2, 80)] {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-row:{}/span {span};height:{height}px", span - 1),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(
+            grid.grid_geometry.as_ref().unwrap().tracks[1],
+            [40., 40., 100., 100.]
+        );
+    }
+
+    #[test]
     fn grid_lanes_counts_intrinsic_repeats_by_track_sizing_function() {
         // At 10px the stub measures a 4-letter word at 24px and the
         // whole unwrapped phrase at 54px.
