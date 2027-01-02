@@ -509,14 +509,20 @@ pub(crate) fn layout_flex_with_height(
             && ccs.width_pct.is_none()
         {
             let minimum = row_minimum(child, styles, measurer);
-            if cs.flex_wrap != style::FlexWrap::NoWrap
-                && base_content == 0.
+            if ((cs.flex_wrap != style::FlexWrap::NoWrap && base_content == 0.)
+                || (child.input_size.is_none()
+                    && !child.children.is_empty()
+                    && child
+                        .children
+                        .iter()
+                        .all(|c| matches!(c.content, BoxContent::Text(_)))
+                    && ccs.writing_mode == style::WritingMode::HorizontalTb))
                 && !ccs.contain_width
                 && !ccs.overflow_scrollport
             {
-                // A zero flex basis does not make ordinary text zero-width
-                // when collecting items into lines. Keep explicit min-width:0
-                // and scrollable items shrinkable.
+                // The longest unbreakable run supplies the automatic
+                // minimum even on a single flex line. An explicit zero
+                // minimum or scrollable overflow still permits shrinking.
                 let edges = p.left + p.right + b.left + b.right;
                 minimum.max(crate::table::cell_min_content_width(child, styles, measurer) - edges)
             } else {
