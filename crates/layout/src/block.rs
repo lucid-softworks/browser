@@ -906,6 +906,7 @@ fn layout_block_beside_floats(
                         measurer,
                         floats,
                         definite_content_h.is_none(),
+                        explicit_w.is_some(),
                     )
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
@@ -1166,6 +1167,7 @@ fn vertical_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     outer: Option<&mut FloatCtx>,
+    assigned_width: bool,
 ) -> Option<f32> {
     let (mode, direction) = ctx.parent_flow;
     if mode == style::WritingMode::HorizontalTb
@@ -1188,8 +1190,10 @@ fn vertical_block_children(
     let mut pending = CollapsingMargin::default();
     let mut cursor = 0.;
     let mut height = 0f32;
-    let auto_width =
-        style_of(parent, styles).is_some_and(|s| s.width.is_none() && s.width_pct.is_none());
+    // Grid and flex sizing can supply a definite physical width even
+    // when the item's computed width is auto.
+    let auto_width = !assigned_width
+        && style_of(parent, styles).is_some_and(|s| s.width.is_none() && s.width_pct.is_none());
     // FloatCtx works in inline/block coordinates. In vertical flow its
     // band is measured down the page, and its clearance advances across it.
     let extent = if content.height > 0. {
@@ -1485,7 +1489,7 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false)
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None, false, true)
 }
 
 fn continuation_after_float(
@@ -1527,6 +1531,7 @@ fn layout_block_children_with_floats(
     measurer: &dyn TextMeasurer,
     mut outer: Option<&mut FloatCtx>,
     auto_height: bool,
+    assigned_width: bool,
 ) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
@@ -1534,9 +1539,15 @@ fn layout_block_children_with_floats(
     if boxx.node.is_none() && matches!(boxx.content, BoxContent::Block) {
         content.height = ctx.viewport.height;
     }
-    if let Some(height) =
-        vertical_block_children(boxx, content, ctx, styles, measurer, outer.as_deref_mut())
-    {
+    if let Some(height) = vertical_block_children(
+        boxx,
+        content,
+        ctx,
+        styles,
+        measurer,
+        outer.as_deref_mut(),
+        assigned_width,
+    ) {
         return height;
     }
     let definite_cb_height = content.height > 0. || explicit_height(boxx, styles).is_some();

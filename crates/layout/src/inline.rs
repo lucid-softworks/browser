@@ -839,14 +839,29 @@ pub(crate) fn layout_inline_children(
                     }
                 }
             }
+            // Align every atomic inline to the greatest distance from
+            // block-start. A later, smaller inline cannot move earlier
+            // boxes past the start edge of the line.
+            let mut atomic_start: Option<f32> = None;
             for (item, _) in &line.items {
                 if let InlineItem::Atomic(b) = item {
                     if b.style.vertical_align == style::VerticalAlign::Baseline {
-                        let width = b.dimensions.margin_box().width;
-                        let origin = (lh - width) * 0.5;
-                        center = origin + atomic_base(b);
+                        let base = atomic_base(b);
+                        let distance = if writing_mode.block_reversed() {
+                            b.dimensions.margin_box().width - base
+                        } else {
+                            base
+                        };
+                        atomic_start = Some(atomic_start.map_or(distance, |d| d.max(distance)));
                     }
                 }
+            }
+            if let Some(distance) = atomic_start {
+                center = if writing_mode.block_reversed() {
+                    lh - distance
+                } else {
+                    distance
+                };
             }
             let indent = if index == 0 { text_indent } else { 0. };
             let mut free = extent - indent - line.width;

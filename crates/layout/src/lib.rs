@@ -9475,6 +9475,62 @@ mod tests {
     }
 
     #[test]
+    fn vertical_baseline_reserves_the_largest_start_side_extent() {
+        for mode in ["vertical-rl", "vertical-lr"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("writing-mode:{mode};width:100px;height:150px;line-height:0"),
+            );
+            let items = [60, 20].map(|width| {
+                let item = doc.append_element(parent, "span");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("display:inline-block;width:{width}px;height:30px"),
+                );
+                item
+            });
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            let start = rect_of(&root, parent).x;
+            let expected = if mode == "vertical-rl" { 70. } else { 30. };
+            for item in items {
+                let r = rect_of(&root, item);
+                assert_eq!(r.x + r.width * 0.5 - start, expected, "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn grid_assigned_width_is_definite_for_an_orthogonal_grandchild() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid:100px / 150px");
+        let item = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "writing-mode:vertical-lr;padding:5px",
+        );
+        let nested = doc.append_element(item, "div");
+        set_attr(
+            &mut doc,
+            nested,
+            "style",
+            "writing-mode:horizontal-tb;width:50%;height:100%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, nested).width, 70.);
+    }
+
+    #[test]
     fn vertical_inline_blocks_keep_descendants_and_advance_by_height() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
