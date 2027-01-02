@@ -1449,23 +1449,49 @@ pub(crate) fn intrinsic_columns(
             _ => 0.,
         })
         .collect();
-    let mut cursor = 0;
+    let mut flow = GridFlow {
+        minor_count: count,
+        ..Default::default()
+    };
+    let dense = cs
+        .extra_properties
+        .get("grid-auto-flow")
+        .is_some_and(|flow| flow.contains("dense"));
     let mut spans = Vec::new();
     let mut lanes = (0f32, 0f32);
     let mut lane_floor = 0f32;
-    for child in grid
+    let mut items = grid
         .children
         .iter()
         .filter(|item| !is_out_of_flow(item, styles))
-    {
-        let (start, span) =
-            placement_to_cell(style_of(child, styles).and_then(|s| s.grid_column), count);
+        .map(|child| {
+            let style = style_of(child, styles);
+            let (col, width) = placement_to_cell(style.and_then(|s| s.grid_column), count);
+            let (row, height) =
+                placement_to_cell(style.and_then(|s| s.grid_row), cs.grid_template_rows.len());
+            (child, col, width, row, height)
+        })
+        .collect::<Vec<_>>();
+    // A row span reserves cells in later rows even in the intrinsic
+    // pass, before there are any physical row sizes to measure.
+    items.sort_by_key(|(child, col, _, row, _)| {
+        (
+            row.is_none(),
+            row.is_some() && col.is_none(),
+            style_of(child, styles).map_or(0, |s| s.order),
+        )
+    });
+    for (child, start, span, row, height) in items {
         if start.unwrap_or(0) + span > count {
             return None;
         }
-        let col = start.unwrap_or_else(|| if cursor + span <= count { cursor } else { 0 });
-        if !cs.grid_lanes && start.is_none() {
-            cursor = col + span;
+        let col = if cs.grid_lanes {
+            start.unwrap_or(0)
+        } else {
+            flow.place(row, start, height, span, dense).1
+        };
+        if col + span > count {
+            return None;
         }
         let m = child.dimensions.margin;
         let edges = m.left + m.right;
