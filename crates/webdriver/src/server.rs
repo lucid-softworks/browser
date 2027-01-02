@@ -1580,7 +1580,9 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
             ));
         }
         let node_id = shadow::resolve(s, engine::WebDriverShadow::NodeId(handle))? as usize;
-        if !s.engine.focus_text_field(node_id) {
+        // Tab is a navigation action, including when sent to the document
+        // body. Keep the focused element as the navigation starting point.
+        if !keys.iter().all(|(key, _)| key == "Tab") && !s.engine.focus_text_field(node_id) {
             return Err(WdError::invalid_argument(
                 "element is not an editable text field",
             ));
@@ -1600,6 +1602,7 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
 fn webdriver_key(ch: char) -> Result<(String, &'static str), WdError> {
     let key = match ch {
         '\u{e003}' => ("Backspace", "Backspace"),
+        '\u{e004}' => ("Tab", "Tab"),
         '\u{e006}' | '\u{e007}' | '\n' | '\r' => ("Enter", "Enter"),
         '\u{e00c}' => ("Escape", "Escape"),
         '\u{e00d}' => (" ", "Space"),

@@ -281,6 +281,8 @@ pub struct Document {
     fragment_target: Option<std::num::NonZeroU32>,
     /// Elements currently in the popover showing state.
     pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
+    /// Element occupying the document's fullscreen top layer.
+    pub fullscreen_element: Option<NodeId>,
     /// Dialogs currently shown with showModal(), excluding modeless open dialogs.
     pub modal_dialogs: Arc<indexmap::IndexSet<NodeId>>,
     /// Explicit video play/pause requests, separate from content attributes.
@@ -546,6 +548,7 @@ impl Document {
             && Arc::ptr_eq(&self.registered_properties, &other.registered_properties)
             && Arc::ptr_eq(&self.disabled_stylesheets, &other.disabled_stylesheets)
             && Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
+            && self.fullscreen_element == other.fullscreen_element
             && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
             && self.is_xml == other.is_xml

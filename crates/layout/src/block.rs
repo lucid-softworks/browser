@@ -2877,7 +2877,15 @@ pub(crate) fn resolve_out_of_flow(
                     .flatten();
                 // Fixed boxes resolve explicit insets against the viewport,
                 // but auto inset pairs still use their normal-flow position.
-                let cb = if position == style::Position::Fixed {
+                let cb = if style_of(child, styles).is_some_and(|s| s.fullscreen) {
+                    let (width, height, _) = style::viewport_metrics();
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        width,
+                        height,
+                    }
+                } else if position == style::Position::Fixed {
                     ctx.fixed
                 } else {
                     grid_cb.unwrap_or(ctx.positioned)

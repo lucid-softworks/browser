@@ -110,13 +110,36 @@ pub(crate) fn order_for_paint(
     // z-indices. Extract them before sorting so ancestor clips and transforms
     // do not apply, then append in opening order for both paint and input.
     let mut layer = Vec::new();
-    if !doc.open_popovers.is_empty() || !doc.modal_dialogs.is_empty() {
+    if !doc.open_popovers.is_empty()
+        || !doc.modal_dialogs.is_empty()
+        || doc.fullscreen_element.is_some()
+    {
         collect_top_layer(root, doc, &mut layer);
         layer.sort_by_key(|(index, _)| *index);
     }
     order_context(root, styles);
     for (_, mut panel) in layer {
         order_context(&mut panel, styles);
+        // Absolute backdrops follow the initial containing block, which
+        // excludes root gutters. Fixed backdrops cover the whole viewport.
+        if crate::style_of(&panel, styles).is_some_and(|s| s.absolute_backdrop) {
+            if let Some(color) = panel
+                .style
+                .extras
+                .as_deref_mut()
+                .and_then(|e| e.modal_backdrop.take())
+            {
+                let mut rect = root.dimensions.content;
+                let (_, height, _) = style::viewport_metrics();
+                rect.height = height;
+                let mut backdrop =
+                    LayoutBox::new(crate::BoxContent::Block, crate::PaintStyle::default(), None);
+                backdrop.dimensions.content = rect;
+                backdrop.style.background_color = Some((color.r, color.g, color.b));
+                backdrop.style.background_alpha = color.a;
+                root.children.push(backdrop);
+            }
+        }
         root.children.push(panel);
     }
 }
@@ -130,6 +153,9 @@ fn collect_top_layer(
         let child = &mut parent.children[i];
         collect_top_layer(child, doc, layer);
         if let Some(index) = child.node.and_then(|id| {
+            if doc.fullscreen_element == Some(id) {
+                return Some(usize::MAX);
+            }
             doc.open_popovers.get_index_of(&id).or_else(|| {
                 doc.modal_dialogs
                     .get_index_of(&id)

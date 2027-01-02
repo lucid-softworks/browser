@@ -775,6 +775,8 @@ pub struct ComputedStyle {
     pub first_line_align: VerticalAlign,
     /// Present for modal dialogs, including a transparent backdrop.
     pub modal_backdrop: Option<Rgba>,
+    pub fullscreen: bool,
+    pub absolute_backdrop: bool,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,

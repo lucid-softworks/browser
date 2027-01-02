@@ -187,6 +187,8 @@ impl Default for ComputedStyle {
             first_line_align: VerticalAlign::Baseline,
             first_letter: None,
             modal_backdrop: None,
+            fullscreen: false,
+            absolute_backdrop: false,
             before: None,
             scroll_buttons: None,
             marker_group: None,

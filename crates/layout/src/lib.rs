@@ -273,16 +273,18 @@ fn layout_flow(
                 let rect = child.dimensions.border_box();
                 if rect.width > 0.
                     && rect.height > 0.
-                    && (if reverse_x {
-                        rect.x < port.x + port.width
-                    } else {
-                        rect.x + rect.width > port.x
-                    })
-                    && (if reverse_y {
-                        rect.y < port.y + port.height
-                    } else {
-                        rect.y + rect.height > port.y
-                    })
+                    && (!visible[0]
+                        || if reverse_x {
+                            rect.x < port.x + port.width
+                        } else {
+                            rect.x + rect.width > port.x
+                        })
+                    && (!visible[1]
+                        || if reverse_y {
+                            rect.y < port.y + port.height
+                        } else {
+                            rect.y + rect.height > port.y
+                        })
                 {
                     axes[0] |= visible[0]
                         && if reverse_x {

@@ -305,6 +305,7 @@ pub(crate) enum Pseudo {
     FocusWithin,
     FocusVisible,
     Modal,
+    Fullscreen,
     PopoverOpen,
     /// `:lang(<ident>)` — matches if the element's (inherited) `lang` equals the argument or begins
     /// with `<arg>-`. The argument is stored lowercased.
@@ -1564,6 +1565,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "focus-within" => Pseudo::FocusWithin,
         "focus-visible" => Pseudo::FocusVisible,
         "modal" => Pseudo::Modal,
+        "fullscreen" => Pseudo::Fullscreen,
         "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
         "target" => Pseudo::Target(None),
@@ -2858,6 +2860,7 @@ fn pseudo_matches(
                 && (!POINTER_FOCUS.get() || dom::is_editable_text_field(doc, id))
         }
         Pseudo::Modal => doc.modal_dialogs.contains(&id),
+        Pseudo::Fullscreen => doc.fullscreen_element == Some(id),
         Pseudo::PopoverOpen => doc.open_popovers.contains(&id),
         Pseudo::FocusWithin => {
             let f = interaction_focused();
@@ -3130,6 +3133,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          address { display: block }
          dialog { display: none; margin: auto; padding: 1em; border: 2px solid #767676; background-color: #ffffff; color: #000000 }
          dialog[open] { display: block }
+         :fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; width:100vw !important; height:100vh !important }
+         :fullscreen::backdrop { background-color:black; position:fixed }
          dialog:modal { position: fixed; left: 0; right: 0; top: 0; bottom: 0 }
          dialog:modal::backdrop { background-color: rgba(0,0,0,0.1) }
          [popover] { position: fixed; padding: 0.25em; border: 2px solid; margin: auto }

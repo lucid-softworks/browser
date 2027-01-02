@@ -785,6 +785,14 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
 /// Removed dialogs lose modality and removed popovers stay closed on reinsertion.
 fn clear_removed_top_layer(state: &HostState, child: dom::NodeId) {
     let mut doc = state.doc.borrow_mut();
+    let mut ancestor = doc.fullscreen_element;
+    while let Some(id) = ancestor {
+        if id == child {
+            doc.fullscreen_element = None;
+            break;
+        }
+        ancestor = doc.get(id).parent;
+    }
     if doc.open_popovers.is_empty() && doc.modal_dialogs.is_empty() {
         return;
     }
@@ -1384,8 +1392,15 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .copied()
                 .unwrap_or_default();
             if let Some(&(end_x, end_y, _)) = state.flow_ends.borrow().get(&owner.0) {
-                width = width.max(end_x + dx);
-                height = height.max(end_y + dy);
+                // Column geometry is recorded before scrolling and uses
+                // the full set of fragments, including empty trailing space.
+                let multicol = crate::style_query::with_metric_styles(&state, path, |_, styles| {
+                    styles
+                        .get(&owner)
+                        .is_some_and(|s| s.column_count.is_some() || s.column_width.is_some())
+                });
+                width = width.max(if multicol { end_x } else { end_x + dx });
+                height = height.max(if multicol { end_y } else { end_y + dy });
             }
             crate::style_query::with_metric_styles(&state, path, |doc, map| {
                 let container = map.get(&owner);

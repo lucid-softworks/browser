@@ -2328,6 +2328,8 @@ pub(crate) fn compute_element_style<'a>(
         first_line_align: VerticalAlign::Baseline,
         first_letter: None,
         modal_backdrop: None,
+        fullscreen: false,
+        absolute_backdrop: false,
         before: None,
         scroll_buttons: None,
         marker_group: None,
@@ -3473,8 +3475,10 @@ pub(crate) fn compute_element_style<'a>(
         .get("scroll-marker-group")
         .is_some_and(|v| v != "none")
     {
-        style.marker_group = cascade_pseudo(&style, None, &group_matches, &vars)
-            .or_else(|| Some(Box::new(initial_pseudo_style(&style))));
+        static GROUP: std::sync::LazyLock<Vec<(String, String)>> =
+            std::sync::LazyLock::new(|| vec![("display".into(), "block".into())]);
+        group_matches.push((0, 0, 0, GROUP.as_slice(), None));
+        style.marker_group = cascade_pseudo(&style, None, &group_matches, &vars);
         // Scroll marker groups establish independent layout and size
         // containment even when the author sets contain:none.
         if let Some(group) = &mut style.marker_group {
@@ -3602,9 +3606,13 @@ pub(crate) fn compute_element_style<'a>(
         style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
     }
 
-    if doc.modal_dialogs.contains(&node_id) {
+    style.fullscreen = doc.fullscreen_element == Some(node_id);
+    if style.fullscreen || doc.modal_dialogs.contains(&node_id) {
         let backdrop = cascade_pseudo(&style, None, &backdrop_matches, &vars);
-        let color = backdrop.and_then(|s| {
+        style.absolute_backdrop = backdrop
+            .as_ref()
+            .is_some_and(|s| s.position == Position::Absolute);
+        let color = backdrop.filter(|s| !s.display_none).and_then(|s| {
             let (r, g, b) = s.background_color?;
             Some(Rgba {
                 r,
