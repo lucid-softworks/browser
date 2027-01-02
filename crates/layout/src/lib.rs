@@ -11866,6 +11866,48 @@ mod tests {
     }
 
     #[test]
+    fn vertical_subgrid_shares_central_baselines_across_inherited_tracks() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;writing-mode:vertical-rl;width:200px;grid:100px 100px / repeat(4, 40px)",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(&mut doc, sub, "style", "display:grid;grid-area:1/1/3/3;grid-template:subgrid / subgrid;padding-right:8px;gap:10px");
+        let items = [sub, grid].map(|parent| {
+            [
+                ("baseline", 30),
+                ("last baseline", 40),
+                ("baseline", 20),
+                ("last baseline", 10),
+            ]
+            .map(|(alignment, width)| {
+                let item = doc.append_element(parent, "div");
+                let width = if parent == grid { 10 } else { width };
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("align-self:{alignment};width:{width}px"),
+                );
+                item
+            })
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let center = |node| {
+            let rect = rect_of(&tree, node);
+            rect.x + rect.width * 0.5 - rect_of(&tree, grid).x
+        };
+        for group in items {
+            assert_eq!(group.map(center), [177., 125., 85., 5.]);
+        }
+    }
+
+    #[test]
     fn baseline_alignment_crosses_a_padded_subgrid_in_both_directions() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");

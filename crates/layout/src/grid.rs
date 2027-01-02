@@ -1538,6 +1538,7 @@ pub(crate) fn layout_grid(
     let mut inherited_baselines = Vec::new();
     if let Some(area) = boxx.subgrid_rows.take() {
         let SubgridAxis {
+            measuring,
             baselines,
             sizes: mut heights,
             gap,
@@ -1580,11 +1581,17 @@ pub(crate) fn layout_grid(
                 };
             }
         }
-        cs.grid_template_rows = heights.into_iter().map(style::TrackSize::Px).collect();
+        cs.grid_template_rows = if measuring {
+            vec![style::TrackSize::Auto; heights.len()]
+        } else {
+            heights.into_iter().map(style::TrackSize::Px).collect()
+        };
     }
+    let mut inherited_columns = Vec::new();
     if let Some(area) = boxx.subgrid_columns.take() {
         let SubgridAxis {
-            baselines: _,
+            measuring: _,
+            mut baselines,
             sizes: mut widths,
             gap,
             mut names,
@@ -1592,6 +1599,7 @@ pub(crate) fn layout_grid(
         } = *area;
         if reversed != reversed_axis(&cs, true) {
             widths.reverse();
+            baselines.reverse();
             names.reverse();
         }
         inherited_x = names;
@@ -1611,6 +1619,28 @@ pub(crate) fn layout_grid(
             &mut cs.column_gap,
             cs.gap_fractions[1].is_some(),
         );
+        if !baselines.is_empty() {
+            let half = (cs.column_gap - gap) / 2.;
+            let n = baselines.len();
+            for (i, [left, right]) in baselines.iter_mut().enumerate() {
+                let physical = if reversed_axis(&cs, true) {
+                    n - i - 1
+                } else {
+                    i
+                };
+                *left -= if physical == 0 {
+                    d.margin.left + d.border.left + d.padding.left
+                } else {
+                    half
+                };
+                *right -= if physical + 1 == n {
+                    d.margin.right + d.border.right + d.padding.right
+                } else {
+                    half
+                };
+            }
+            inherited_columns = baselines;
+        }
         cs.grid_template_columns = widths.into_iter().map(style::TrackSize::Px).collect();
     }
 
@@ -2495,7 +2525,9 @@ pub(crate) fn layout_grid(
                 .extra_properties
                 .get("text-orientation")
                 .is_some_and(|v| v == "sideways");
-            let offset = if parallel && !child.children.is_empty() {
+            let offset = if parallel && vertical && child.children.is_empty() && !sideways {
+                margin + intrinsic_width(child, styles, measurer) * 0.5
+            } else if parallel && !child.children.is_empty() {
                 let line = s
                     .line_height
                     .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
@@ -3476,6 +3508,7 @@ pub(crate) fn layout_grid(
     let mut orthogonal_baselines = Vec::new();
     let mut groups = vec![[[0f32; 2]; 2]; used_rows];
     let mut shared_baselines = false;
+    let mut column_groups = Vec::<[f32; 2]>::new();
     let mut first_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut last_bl: Vec<Option<f32>> = vec![None; boxx.children.len()];
     let mut mbox_h: Vec<f32> = vec![0.0; boxx.children.len()];
@@ -3527,6 +3560,7 @@ pub(crate) fn layout_grid(
         {
             let end = (p.col + p.col_span).min(num_cols);
             item.subgrid_columns = Some(Box::new(SubgridAxis {
+                measuring: false,
                 baselines: Vec::new(),
                 sizes: col_widths[p.col..end].to_vec(),
                 gap: cs.column_gap,
@@ -3585,6 +3619,28 @@ pub(crate) fn layout_grid(
             let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
             let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
             let ccs = style_of(child, styles).cloned().unwrap_or_default();
+            // Auto-placement needs the inherited row boundaries even before
+            // sizing has established the heights of those rows.
+            if !column_lanes
+                && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb)
+            {
+                let end_row = (p.row + p.row_span).min(used_rows);
+                child.subgrid_rows = Some(Box::new(SubgridAxis {
+                    measuring: true,
+                    baselines: Vec::new(),
+                    sizes: vec![0.; end_row - p.row],
+                    gap: cs.row_gap,
+                    names: inherited_names(
+                        &y_names,
+                        cs.grid_areas.as_deref(),
+                        vertical,
+                        before_rows,
+                        p.row..end_row,
+                        row_lanes && placement_to_cell(y_placement(&ccs), num_rows).0.is_none(),
+                    ),
+                    reversed: reversed_axis(&cs, false),
+                }));
+            }
             let cw = p
                 .lane
                 .map(|(_, width)| width)
@@ -3702,6 +3758,48 @@ pub(crate) fn layout_grid(
                                 shared_baselines = true;
                                 group[0] = group[0].max(above + top);
                                 group[1] = group[1].max(below + bottom);
+                            }
+                        }
+                    }
+                }
+            }
+            if !row_lanes
+                && shares_grid_axis(&ccs, ccs.writing_mode == style::WritingMode::HorizontalTb)
+            {
+                if let Some(geometry) = child
+                    .grid_geometry
+                    .as_ref()
+                    .filter(|g| !g.column_groups.is_empty())
+                {
+                    column_groups.resize(num_cols, [0.; 2]);
+                    let half = if ccs.gap_fractions[1].is_some() {
+                        (ccs.column_gap - cs.column_gap) / 2.
+                    } else {
+                        0.
+                    };
+                    let reverse = reversed_axis(&ccs, true) != rtl;
+                    for (local, pair) in geometry.column_groups.iter().take(p.col_span).enumerate()
+                    {
+                        let index = if reverse {
+                            p.col_span - 1 - local
+                        } else {
+                            local
+                        };
+                        let physical = if rtl { p.col_span - 1 - index } else { index };
+                        let left = if physical == 0 {
+                            m.left + b.left + pad.left
+                        } else {
+                            half
+                        };
+                        let right = if physical + 1 == p.col_span {
+                            m.right + b.right + pad.right
+                        } else {
+                            half
+                        };
+                        let group = &mut column_groups[p.col + index];
+                        for (side, edge) in [left, right].into_iter().enumerate() {
+                            if pair[side] > 0. {
+                                group[side] = group[side].max(pair[side] + edge);
                             }
                         }
                     }
@@ -4269,6 +4367,13 @@ pub(crate) fn layout_grid(
         x_groups[col][dir] = x_groups[col][dir].max(offset);
     }
 
+    for shared in [&column_groups, &inherited_columns] {
+        for (target, pair) in x_groups.iter_mut().zip(shared) {
+            for side in 0..2 {
+                target[side] = target[side].max(pair[side]);
+            }
+        }
+    }
     let positioned = cs.position != style::Position::Static || crate::sizing::captures_fixed(&cs);
     let x_end = col_x.last().copied().unwrap_or_default();
     let y_end = row_y.last().copied().unwrap_or_default();
@@ -4280,6 +4385,14 @@ pub(crate) fn layout_grid(
         },
         lane_edges: Default::default(),
         vertical_baselines: [None; 2],
+        column_groups: if !row_lanes
+            && shares_grid_axis(&cs, !vertical)
+            && x_groups.iter().any(|g| g[0] > 0. || g[1] > 0.)
+        {
+            x_groups.clone()
+        } else {
+            Vec::new()
+        },
         row_groups: if !vertical && shares_grid_axis(&cs, false) {
             groups
         } else {
@@ -4577,7 +4690,10 @@ pub(crate) fn layout_grid(
         // Self-alignment cannot displace the inherited grid lines.
         let shared_y = !column_lanes
             && shares_grid_axis(&ccs, ccs.writing_mode != style::WritingMode::HorizontalTb);
-        let inline_off = if child.subgrid_columns.is_some() {
+        let inline_off = if let Some(axis) = child.subgrid_columns.as_mut() {
+            if !column_groups.is_empty() || !inherited_columns.is_empty() {
+                axis.baselines = x_groups[p.col..p.col + p.col_span].to_vec();
+            }
             cw = available;
             0.
         } else if let Some((column, direction, offset, align_right)) = x_baselines[p.idx] {
@@ -4739,6 +4855,7 @@ pub(crate) fn layout_grid(
         };
         if shared_y {
             child.subgrid_rows = Some(Box::new(SubgridAxis {
+                measuring: false,
                 baselines: if !vertical
                     && !column_lanes
                     && (shared_baselines || !inherited_baselines.is_empty())

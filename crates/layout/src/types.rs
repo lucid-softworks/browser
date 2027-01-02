@@ -73,6 +73,8 @@ pub struct GridGeometry {
     /// First and last baseline groups in shared rows, each measured
     /// above and below its baseline from the row edges.
     pub(crate) row_groups: Vec<[[f32; 2]; 2]>,
+    /// Shared vertical baseline distances from physical left and right.
+    pub(crate) column_groups: Vec<[f32; 2]>,
     /// Child indices in grid order for fallback baseline synthesis.
     pub baseline_items: [Option<usize>; 2],
     pub tracks: [Vec<f32>; 2],
@@ -672,6 +674,8 @@ pub trait TextMeasurer {
 /// One inherited slice in the parent grid's track order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubgridAxis {
+    /// During intrinsic sizing only the track count and line names are known.
+    pub measuring: bool,
     /// Parent first ascent and last descent for each shared row.
     pub baselines: Vec<[f32; 2]>,
     pub sizes: Vec<f32>,
