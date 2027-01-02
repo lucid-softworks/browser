@@ -3602,7 +3602,23 @@ pub(crate) fn layout_grid(
                         .get("grid-auto-flow")
                         .is_some_and(|v| v.starts_with("column"))
                 {
-                    minima[p.col] = minima[p.col].max(size);
+                    // A standalone auto column can wrap when its shared
+                    // rows are laid out. Use its minimum contribution for
+                    // the track floor and keep the preferred size as the limit.
+                    let minimum = if !s.grid_lanes && !s.width_max_content {
+                        intrinsic_columns(sub, s, styles, measurer, true)
+                            .map(|min| {
+                                (border_width - width + reserved + min)
+                                    .min(item_max_width(sub, styles))
+                                    .max(crate::intrinsic::definite_min_border_width(sub, styles))
+                                    + d.margin.left
+                                    + d.margin.right
+                            })
+                            .unwrap_or(size)
+                    } else {
+                        size
+                    };
+                    minima[p.col] = minima[p.col].max(minimum);
                 }
                 maxima[p.col] = maxima[p.col].max(size);
             }
