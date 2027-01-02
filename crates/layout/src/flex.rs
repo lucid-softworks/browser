@@ -1463,6 +1463,11 @@ pub(crate) fn flex_item_baseline(
             let border = b.dimensions.border_box();
             return border.y + border.height;
         }
+        if b.grid_geometry.is_some() && bcs.is_some_and(|s| s.display == style::Display::Grid) {
+            if let Some(y) = grid_baseline(b, last, styles, line_baseline) {
+                return y;
+            }
+        }
         let dir = bcs.map(|cs| cs.flex_direction);
         let is_flex = matches!(
             bcs.map(|cs| cs.display),
@@ -1883,6 +1888,22 @@ pub(crate) fn measured_line_baseline(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     line_baseline: &dyn Fn(&LayoutBox) -> f32,
 ) -> Option<f32> {
+    // A first baseline exported through a wrapper follows grid order.
+    // Sorting its text by physical top would depend on item padding.
+    if n == 1
+        && matches!(
+            display_of(item, styles),
+            style::Display::InlineBlock | style::Display::TableCell
+        )
+    {
+        if let [grid] = item.children.as_slice() {
+            if grid.grid_geometry.is_some() {
+                if let Some(y) = grid_baseline(grid, false, styles, line_baseline) {
+                    return Some(y);
+                }
+            }
+        }
+    }
     // Collect each leaf as `(top, baseline)`. A `-webkit-box` line-clamp box stacks its lines as flex
     // items / block children (distinct `y`), while a plain block stacks them as inline lines — both
     // give one leaf-group per visual line when grouped by top edge, so we don't rely on line breaks.

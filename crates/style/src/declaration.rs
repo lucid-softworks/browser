@@ -3443,6 +3443,21 @@ pub(crate) fn apply_declaration(
                 .extra_properties
                 .insert("appearance".into(), value.into());
         }
+        "baseline-source" => {
+            let lower = val.trim().to_ascii_lowercase();
+            let value = match lower.as_str() {
+                "first" | "last" | "auto" => lower.as_str(),
+                "initial" | "unset" => "auto",
+                "inherit" => parent
+                    .extra_properties
+                    .get("baseline-source")
+                    .map_or("auto", String::as_str),
+                _ => return,
+            };
+            style
+                .extra_properties
+                .insert("baseline-source".into(), value.into());
+        }
         "text-orientation" => {
             style.text_orientation = match val.trim().to_ascii_lowercase().as_str() {
                 "inherit" | "unset" => parent.text_orientation,

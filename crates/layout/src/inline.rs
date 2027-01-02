@@ -1871,10 +1871,14 @@ fn align_inline_blocks(
             crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
         } else if inline_block(b) && !b.style.clips_overflow && !b.style.vertical_flow {
             // An inline table contributes the first row's baseline (§17.5.3).
-            let n = if is_inline_table(b, styles) {
-                1
-            } else {
-                u32::MAX
+            let source = style_of(b, styles)
+                .and_then(|s| s.extra_properties.get("baseline-source"))
+                .map(String::as_str);
+            let n = match source {
+                Some("first") => 1,
+                Some("last") => u32::MAX,
+                _ if is_inline_table(b, styles) => 1,
+                _ => u32::MAX,
             };
             b.middle_baseline
                 .map(|offset| b.dimensions.content.y + offset)

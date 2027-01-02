@@ -5206,6 +5206,14 @@ pub(crate) fn layout_grid(
                 style::AlignSelf::Baseline if !last => 2,
                 style::AlignSelf::LastBaseline if last => 2,
                 style::AlignSelf::Baseline | style::AlignSelf::LastBaseline if p.row_span == 1 => 1,
+                _ if boxx.children[p.idx]
+                    .children
+                    .iter()
+                    .all(|c| is_out_of_flow(c, styles))
+                    && matches!(boxx.children[p.idx].content, BoxContent::Block) =>
+                {
+                    -1
+                }
                 _ => 0,
             };
             // Placement is already in order-modified document order.
