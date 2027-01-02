@@ -1201,6 +1201,38 @@ mod tests {
     }
 
     #[test]
+    fn cssom_checks_where_math_functions_fit_in_sizes() {
+        let mut e = load_rendered("<div></div>", "math-size.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const failed=[];
+            const check=(expected,prop,value)=>{
+                if(CSS.supports(prop,value)!==expected) failed.push(`${prop}: ${value}`);
+            };
+            for(const math of ['clamp(1px, 50%, 3px)','min(1px, 50%)','max(1px, 50%)']){
+                for(const p of ['width','min-height','max-inline-size']){
+                    check(true,p,math);
+                    check(true,p,`fit-content(${math})`);
+                }
+                check(true,'padding-left',math);
+                check(false,'padding-left',`fit-content(${math})`);
+                for(const p of ['border-top-width','outline-width','column-rule-width','column-width'])
+                    check(false,p,math);
+            }
+            for(const p of ['border-top-width','outline-width','column-rule-width','column-width'])
+                check(true,p,'clamp(1px, 2em, 3px)');
+            check(true,'width','fit-content(clamp(10px, 50%, 200px))');
+            check(false,'width','fit-content(clamp(1s, 2s, 3s))');
+            check(false,'width','fit-content(clamp(1px, 2px))');
+            return failed.join('|');
+        })()"#
+            ),
+            ""
+        );
+    }
+
+    #[test]
     fn progress_folds_constants_and_defers_relative_lengths() {
         let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
         assert_eq!(
