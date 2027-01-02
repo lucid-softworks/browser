@@ -2260,10 +2260,26 @@ impl Engine {
             style::set_forced_colors(self.forced_colors);
             let (mut computed, root_scheme_dark) =
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
+            let vector_sizes = vector_image_sizes(images);
+            style::resolve_size_queries(d, styles, &mut computed, |map| {
+                let tree = layout::layout_document_with_images(
+                    d,
+                    map,
+                    vw,
+                    vh,
+                    measurer,
+                    layout::ImageMetrics {
+                        sizes: &intrinsic_sizes,
+                        generated: &HashMap::new(),
+                        vector_sizes: &vector_sizes,
+                    },
+                    self.focused_node,
+                );
+                layout::query_sizes(&tree, map)
+            });
             self.animations
                 .sample(styles, &mut computed, Instant::now());
             style::apply_embedded_link_colors(d, styles, &mut computed);
-            let vector_sizes = vector_image_sizes(images);
             let generated_images = load_generated_images(
                 d,
                 &computed,

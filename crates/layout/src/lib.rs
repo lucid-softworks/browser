@@ -63,6 +63,29 @@ pub struct VectorSize {
     pub ratio: Option<f32>,
 }
 
+/// Measure query containers in CSS pixels, including their nesting depth.
+pub fn query_sizes(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> (usize, HashMap<dom::NodeId, (f32, f32)>) {
+    let mut depth = 0;
+    let mut sizes = HashMap::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((item, mut level)) = pending.pop() {
+        if let Some(id) = item
+            .node
+            .filter(|id| styles.get(id).is_some_and(style::is_size_container))
+        {
+            let content = item.dimensions.content;
+            sizes.entry(id).or_insert((content.width, content.height));
+            level += 1;
+            depth = depth.max(level);
+        }
+        pending.extend(item.children.iter().map(|child| (child, level)));
+    }
+    (depth, sizes)
+}
+
 /// Sample dimensions and intrinsic sizing information for vector images.
 pub struct ImageMetrics<'a> {
     pub sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
@@ -284,7 +307,7 @@ fn layout_flow(
                     changed = true;
                 }
             }
-            if !b.style.clips_overflow || b.children.is_empty() {
+            if !b.style.clips_overflow || (b.children.is_empty() && b.grid_geometry.is_none()) {
                 continue;
             }
             let Some((id, cs)) = b.node.and_then(|id| styles.get(&id).map(|s| (id, s))) else {
@@ -301,6 +324,14 @@ fn layout_flow(
             block::inset_scrollport(&mut port, gutter);
             if port.width <= 0. || port.height <= 0. {
                 continue;
+            }
+            // Grid areas contribute to scrollable overflow even when
+            // no item occupies the last track. Track ends are relative
+            // to the content edge and stored in logical axis order.
+            if let Some(grid) = &b.grid_geometry {
+                let [width, height] = grid.physical_track_end();
+                axes[0] |= width > port.width + 0.01;
+                axes[1] |= height > port.height + 0.01;
             }
             let (block, inline) = cs.writing_mode.start_edges(cs.direction);
             let reverse_x = [block, inline].contains(&style::EdgeSide::Right);
@@ -5946,6 +5977,40 @@ mod tests {
     }
 
     #[test]
+    fn size_contained_image_has_independent_intrinsic_dimensions() {
+        for (width, expected) in [("auto", 80.), ("120px", 120.), ("50%", 200.)] {
+            let mut doc = dom::Document::new();
+            let img = doc.append_element(doc.root(), "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                &format!(
+                    "display:block;contain:size;contain-intrinsic-size:80px 60px;width:{width}"
+                ),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                400.,
+                100.,
+                &Stub,
+                &HashMap::from([(img, (320., 180.))]),
+                None,
+            );
+            let item = find_box(&tree, &|b| b.node == Some(img)).unwrap();
+            assert_eq!(
+                (
+                    item.dimensions.content.width,
+                    item.dimensions.content.height
+                ),
+                (expected, 60.)
+            );
+        }
+    }
+
+    #[test]
     fn image_contributions_follow_flow_and_include_margins() {
         for (display, expected) in [("inline", 58.), ("inline-block", 58.), ("block", 29.)] {
             let mut doc = dom::Document::new();
@@ -7673,6 +7738,71 @@ mod tests {
         assert_eq!(rects[1].x - rects[0].x, 110.);
         assert_eq!(rects[1].y, rects[0].y);
         assert_eq!(rects[2].y - rects[1].y, 60.);
+    }
+
+    #[test]
+    fn vertical_columns_balance_blocks_and_follow_inline_direction() {
+        for (mode, first, second) in [("vertical-rl", 80., 30.), ("sideways-lr", 0., 50.)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let columns = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                columns,
+                "style",
+                &format!(
+                    "writing-mode:{mode};direction:rtl;column-count:2;column-gap:0;height:100px"
+                ),
+            );
+            let items = [30, 20, 40].map(|width| {
+                let item = doc.append_element(columns, "div");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("display:flex;height:20px;width:{width}px;break-inside:avoid"),
+                );
+                item
+            });
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let container = rect_of(&tree, columns);
+            assert_eq!(container.width, 50., "{mode}");
+            for (item, y) in items.into_iter().zip([first, first, second]) {
+                assert_eq!(rect_of(&tree, item).y - container.y, y, "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn multicol_intrinsic_grid_track_resolves_inherited_normal_gap_in_ems() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-columns:min-content;gap:normal",
+        );
+        let columns = doc.append_element(grid, "div");
+        let item = doc.append_element(columns, "div");
+        set_attr(&mut doc, item, "style", "width:40px;height:10px");
+        for (gap, expected) in [("inherit", 156.), ("0px", 120.), ("5px", 130.)] {
+            set_attr(
+                &mut doc,
+                columns,
+                "style",
+                &format!("columns:3;font-size:18px;column-gap:{gap}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let width = find_box(&root, &|b| b.node == Some(columns))
+                .unwrap()
+                .dimensions
+                .content
+                .width;
+            assert_eq!(width, expected, "{gap}");
+        }
     }
 
     #[test]
@@ -9668,6 +9798,62 @@ mod tests {
     }
 
     #[test]
+    fn vertical_baseline_reserves_the_largest_start_side_extent() {
+        for mode in ["vertical-rl", "vertical-lr"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("writing-mode:{mode};width:100px;height:150px;line-height:0"),
+            );
+            let items = [60, 20].map(|width| {
+                let item = doc.append_element(parent, "span");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("display:inline-block;width:{width}px;height:30px"),
+                );
+                item
+            });
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            let start = rect_of(&root, parent).x;
+            let expected = if mode == "vertical-rl" { 70. } else { 30. };
+            for item in items {
+                let r = rect_of(&root, item);
+                assert_eq!(r.x + r.width * 0.5 - start, expected, "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn grid_assigned_width_is_definite_for_an_orthogonal_grandchild() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid:100px / 150px");
+        let item = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "writing-mode:vertical-lr;padding:5px",
+        );
+        let nested = doc.append_element(item, "div");
+        set_attr(
+            &mut doc,
+            nested,
+            "style",
+            "writing-mode:horizontal-tb;width:50%;height:100%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, nested).width, 70.);
+    }
+
+    #[test]
     fn vertical_inline_blocks_keep_descendants_and_advance_by_height() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -9735,6 +9921,26 @@ mod tests {
         );
         // It sits to the right of the leading "ab" word (x > content origin 0).
         assert!(ibbox.dimensions.content.x > 0.0);
+    }
+
+    #[test]
+    fn row_lane_percentage_tolerance_uses_the_grid_axis_after_sizing() {
+        let items = grid_item_rects(
+            "display:grid-lanes;width:100px;grid-template-rows:repeat(2,100px);fit-tolerance:10%",
+            &[("width:25px", ""), ("width:10px", ""), ("width:10px", "")],
+        );
+        assert_eq!(items[2].x - items[0].x, 25.);
+        assert_eq!(items[2].y, items[0].y);
+    }
+
+    #[test]
+    fn dense_lane_tolerance_keeps_the_first_eligible_running_position() {
+        let items = grid_item_rects(
+            "display:grid-lanes;grid-template-columns:repeat(2,50px);fit-tolerance:10px;grid-lanes-pack:dense",
+            &[("height:50px",""), ("height:40px",""), ("height:10px","")],
+        );
+        assert_eq!(items[2].x, items[0].x);
+        assert_eq!(items[2].y - items[0].y, 50.);
     }
 
     #[test]
@@ -9939,6 +10145,28 @@ mod tests {
             .iter()
             .map(|child| child.dimensions.border_box())
             .collect()
+    }
+
+    #[test]
+    fn vertical_text_wraps_before_advancing_the_row_lane() {
+        let items = grid_item_rects(
+            "display:inline grid-lanes;grid-template-rows:min-content;column-gap:3px;font:10px/1 monospace",
+            &[("writing-mode:vertical-rl", "X X"), ("width:10px", "")],
+        );
+        assert_eq!(items[0].width, 20.);
+        assert_eq!(items[1].x - items[0].x, 23.);
+    }
+
+    #[test]
+    fn vertical_spanning_text_grows_rows_to_its_inline_width() {
+        let items = grid_item_rects(
+            "display:grid;height:100px;grid-template-rows:repeat(2,fit-content(50px));row-gap:4px",
+            &[(
+                "writing-mode:vertical-lr;grid-row:1/-1;font-size:10px",
+                "abc def",
+            )],
+        );
+        assert_eq!(items[0].height, 42.);
     }
 
     #[test]
@@ -10599,12 +10827,95 @@ mod tests {
     }
 
     #[test]
+    fn grid_ignores_preserved_whitespace_only_runs() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;white-space:pre");
+        doc.append_child(grid, dom::NodeData::Text("\n  \t".into()));
+        doc.append_element(grid, "div");
+        doc.append_child(grid, dom::NodeData::Text("\n".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let item = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(item.children.len(), 1);
+    }
+
+    #[test]
+    fn inline_grid_sizes_implicit_columns_before_percentage_resolution() {
+        let rects = grid_item_rects(
+            "display:inline-grid;grid-template-columns:50%;justify-content:space-between",
+            &[
+                ("grid-column:1;width:90px", ""),
+                ("grid-column:2;width:30px", ""),
+            ],
+        );
+        assert_eq!(rects[1].x - rects[0].x, 90.);
+    }
+
+    #[test]
+    fn flex_fraction_includes_direct_and_subgridded_items() {
+        for (direct, nested, unit) in [(20, 10, 20.), (10, 60, 30.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            let item = doc.append_element(grid, "div");
+            let sub = doc.append_element(grid, "div");
+            let leaf = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-columns:1fr 2fr 3fr",
+            );
+            set_attr(&mut doc, item, "style", &format!("width:{direct}px"));
+            set_attr(
+                &mut doc,
+                sub,
+                "style",
+                "display:grid;grid-template-columns:subgrid;grid-column:2/span 2",
+            );
+            set_attr(&mut doc, leaf, "style", &format!("width:{nested}px"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).width, 6. * unit);
+            assert_eq!(rect_of(&tree, sub).width, 5. * unit);
+        }
+    }
+
+    #[test]
     fn implicit_column_adds_to_inline_grid_flex_fraction() {
         let rects = grid_item_rects(
             "display:inline-grid;grid-template-columns:minmax(0,1fr)",
             &[("width:50px", ""), ("grid-column:2;width:25px", "")],
         );
         assert_eq!(rects[1].x - rects[0].x, 50.);
+    }
+
+    #[test]
+    fn empty_auto_fit_columns_collapse_before_inline_grid_shrink_to_fit() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;min-width:75px;grid-template-columns:repeat(auto-fit,30px)",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, grid).width, 75.);
+    }
+
+    #[test]
+    fn max_content_grid_distributes_spanning_text_before_maximizing_auto_tracks() {
+        let items = grid_item_rects(
+            "display:grid;grid-template-columns:auto auto;width:max-content;font-size:10px",
+            &[
+                ("grid-column:1/-1", "XX XX XX"),
+                ("grid-column:2", "XX XX XX"),
+            ],
+        );
+        assert_eq!(items[0].width, 66.);
+        assert_eq!(items[1].width, 48.);
     }
 
     #[test]
@@ -10647,6 +10958,63 @@ mod tests {
             let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
             let item = find_box(&root, &|b| b.node == Some(parent)).unwrap();
             assert_eq!(item.dimensions.content.width, expected);
+        }
+    }
+
+    #[test]
+    fn longer_row_spans_grow_rows_not_already_sized_by_shorter_spans() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-rows:repeat(4,auto)",
+        );
+        for (span, height) in [(3, 240), (2, 80)] {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-row:{}/span {span};height:{height}px", span - 1),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(
+            grid.grid_geometry.as_ref().unwrap().tracks[1],
+            [40., 40., 100., 100.]
+        );
+    }
+
+    #[test]
+    fn grid_lanes_counts_intrinsic_repeats_by_track_sizing_function() {
+        // At 10px the stub measures a 4-letter word at 24px and the
+        // whole unwrapped phrase at 54px.
+        for (track, count) in [
+            ("min-content", 5),
+            ("max-content", 2),
+            ("minmax(min-content,min-content)", 5),
+            ("minmax(max-content,max-content)", 2),
+            ("min-content max-content", 2),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc,grid,"style",&format!("display:grid-lanes;font-size:10px;width:125px;grid-template-columns:repeat(auto-fill,{track})"));
+            for _ in 0..5 {
+                let item = doc.append_element(grid, "div");
+                doc.append_child(item, dom::NodeData::Text("abcd efgh".into()));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(
+                grid.grid_geometry.as_ref().unwrap().tracks[0].len(),
+                count,
+                "{track}"
+            );
         }
     }
 
@@ -10855,6 +11223,69 @@ mod tests {
             (38., 0., 52., 50.)
         );
         assert_eq!((rects[4].x, rects[4].y), (100., 0.));
+    }
+
+    #[test]
+    fn empty_row_lanes_keep_repeated_tracks_without_expanding_the_minimum_height() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:repeat(auto-fill,40px);min-height:55px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.height, 55.);
+        assert_eq!(grid.grid_geometry.as_ref().unwrap().tracks[1], [40., 40.]);
+    }
+
+    #[test]
+    fn column_flex_min_content_width_resists_cross_axis_stretch() {
+        let mut doc = dom::Document::new();
+        let flex = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            flex,
+            "style",
+            "display:flex;flex-direction:column-reverse;width:100px;font-size:10px",
+        );
+        let item = doc.append_element(flex, "div");
+        set_attr(&mut doc, item, "style", "width:min-content");
+        doc.append_child(item, dom::NodeData::Text("abc d".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let item = find_box(&root, &|b| b.node == Some(item)).unwrap();
+        assert_eq!(item.dimensions.content.width, 18.);
+    }
+
+    #[test]
+    fn grid_lanes_ignores_negative_lines_in_the_packing_axis() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-auto-columns:40px",
+        );
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "height:20px;grid-row:-8");
+        let second = doc.append_element(grid, "div");
+        set_attr(&mut doc, second, "style", "height:10px;grid-column:span 2");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(grid).height, 30.);
+        assert_eq!(rect(second).y, rect(first).y + 20.);
+        assert_eq!(rect(second).width, 80.);
     }
 
     #[test]
@@ -11105,6 +11536,32 @@ mod tests {
     }
 
     #[test]
+    fn vertical_rtl_grid_resolves_physical_alignment_for_tracks_and_items() {
+        for (content, items, expected) in [
+            ("left", "left", 0.),
+            ("left", "right", 30.),
+            ("right", "left", 60.),
+            ("right", "right", 90.),
+            ("start", "start", 90.),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!(
+                "display:grid;writing-mode:vertical-rl;direction:rtl;grid:20px / 40px;height:100px;justify-content:{content};justify-items:{items}"
+            ));
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", "height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, item).y - rect_of(&tree, grid).y,
+                expected,
+                "{content} {items}"
+            );
+        }
+    }
+
+    #[test]
     fn grid_vertical_tracks_use_logical_lines_and_physical_sizes() {
         for (mode, direction, x, y) in [
             ("vertical-lr", "ltr", 45., 33.),
@@ -11293,6 +11750,89 @@ mod tests {
                 || (bbox.dimensions.content.x - gx).abs() > 0.01,
             "auto item overlaps the pinned cell",
         );
+    }
+
+    #[test]
+    fn spanning_vertical_text_wraps_across_shared_min_content_rows() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;grid:min-content min-content/min-content;width:fit-content;align-items:start;font-size:10px;line-height:10px");
+        let vertical = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            vertical,
+            "style",
+            "writing-mode:vertical-lr;grid-area:1/1/3/2",
+        );
+        doc.append_child(vertical, dom::NodeData::Text("ab c d".into()));
+        let horizontal = doc.append_element(grid, "div");
+        set_attr(&mut doc, horizontal, "style", "grid-area:1/1");
+        doc.append_child(horizontal, dom::NodeData::Text("e f".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!((rect(grid).width, rect(grid).height), (30., 12.));
+        assert_eq!(rect(vertical).height, 12.);
+        assert_eq!(rect(horizontal).height, 10.);
+    }
+
+    #[test]
+    fn grid_orthogonal_text_wraps_in_the_remaining_inline_space() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style",
+            "display:grid;position:relative;width:100px;height:50px;grid:50px/100px;place-items:start;font-size:10px;line-height:12px");
+        let mut items = Vec::new();
+        for rule in ["margin-top:14px", "position:absolute;top:14px"] {
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("writing-mode:vertical-lr;grid-area:1/1/2/2;{rule}"),
+            );
+            doc.append_child(item, dom::NodeData::Text("aaa bbb".into()));
+            items.push(item);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        for item in items {
+            let rect = find_box(&root, &|b| b.node == Some(item))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (24., 36.));
+        }
+    }
+
+    #[test]
+    fn intrinsic_grid_fraction_accounts_for_shared_columns_with_fixed_minima() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:inline-grid;grid-template-columns:repeat(4,minmax(0px,1fr))",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-column:1/-1;grid-template-columns:subgrid;width:30px",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(&mut doc, item, "style", "width:20px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let grid = find_box(&root, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(grid.dimensions.content.width, 80.);
     }
 
     #[test]
@@ -11548,6 +12088,101 @@ mod tests {
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
         assert_eq!(rect_of(&tree, grid).width, 90.);
         assert_eq!(rect_of(&tree, cells[1]).x - rect_of(&tree, cells[0]).x, 40.);
+    }
+
+    #[test]
+    fn inline_grid_measures_wrapped_vertical_atomic_items() {
+        for (item_style, height, expected) in [("", 60, 80.), ("width:50%", 30, 40.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            let item = doc.append_element(grid, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-template-rows:80px",
+            );
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("writing-mode:vertical-rl;{item_style}"),
+            );
+            for _ in 0..2 {
+                let span = doc.append_element(item, "span");
+                set_attr(
+                    &mut doc,
+                    span,
+                    "style",
+                    &format!("display:inline-block;width:40px;height:{height}px"),
+                );
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, grid).width, expected, "{item_style}");
+        }
+    }
+
+    #[test]
+    fn reverse_scrollport_matches_empty_tracks_and_positioned_overflow() {
+        for (display, position) in [("display:grid;grid:140px / 160px", false), ("", true)] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let port = doc.append_element(parent, "div");
+            set_attr(&mut doc, port, "style", &format!("position:relative;overflow:scroll;writing-mode:vertical-rl;width:120px;height:120px;{display}"));
+            if position {
+                let child = doc.append_element(port, "div");
+                set_attr(
+                    &mut doc,
+                    child,
+                    "style",
+                    "position:absolute;width:140px;height:160px",
+                );
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = find_box(&tree, &|b| b.node == Some(port)).unwrap();
+            let thumb = b.style.extras.as_deref().and_then(|e| e.horizontal_scroll);
+            assert_eq!(thumb, Some((32., 32.)), "{display}");
+        }
+    }
+
+    #[test]
+    fn empty_grid_tracks_generate_scrollbars_in_both_writing_modes() {
+        for mode in ["horizontal-tb", "vertical-lr"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "main");
+            let grid = doc.append_element(parent, "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;overflow:auto;writing-mode:{mode};width:100px;height:100px;grid:150px / 160px"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+            assert_eq!(b.style.auto_scrollbar, [true, true], "{mode}");
+        }
+    }
+
+    #[test]
+    fn oversized_subgrid_gaps_do_not_displace_later_lines() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let sub = doc.append_element(grid, "div");
+        let item = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:repeat(3, 80px)",
+        );
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;grid-template-columns:subgrid;grid-column:span 3;column-gap:200px",
+        );
+        set_attr(&mut doc, item, "style", "grid-column:3;width:10px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 260.);
     }
 
     #[test]
@@ -12291,6 +12926,141 @@ mod tests {
     }
 
     #[test]
+    fn vertical_subgrid_shares_central_baselines_across_inherited_tracks() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;writing-mode:vertical-rl;width:200px;grid:100px 100px / repeat(4, 40px)",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(&mut doc, sub, "style", "display:grid;grid-area:1/1/3/3;grid-template:subgrid / subgrid;padding-right:8px;gap:10px");
+        let items = [sub, grid].map(|parent| {
+            [
+                ("baseline", 30),
+                ("last baseline", 40),
+                ("baseline", 20),
+                ("last baseline", 10),
+            ]
+            .map(|(alignment, width)| {
+                let item = doc.append_element(parent, "div");
+                let width = if parent == grid { 10 } else { width };
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("align-self:{alignment};width:{width}px"),
+                );
+                item
+            })
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let center = |node| {
+            let rect = rect_of(&tree, node);
+            rect.x + rect.width * 0.5 - rect_of(&tree, grid).x
+        };
+        for group in items {
+            assert_eq!(group.map(center), [177., 125., 85., 5.]);
+        }
+    }
+
+    #[test]
+    fn baseline_alignment_crosses_a_padded_subgrid_in_both_directions() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid: auto auto / 50px 50px;row-gap:4px",
+        );
+        let inner = doc.append_element(grid, "div");
+        set_attr(&mut doc, inner, "style", "display:grid;grid-template-rows:subgrid;grid-row:1/3;grid-column:1;padding-top:8px;row-gap:12px");
+        let items = [(inner, 1, 30), (inner, 2, 10), (grid, 1, 10), (grid, 2, 30)].map(
+            |(parent, row, height)| {
+                let item = doc.append_element(parent, "div");
+                let column = if parent == grid { 2 } else { 1 };
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("grid-area:{row}/{column};height:{height}px;align-self:baseline"),
+                );
+                item
+            },
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+        let bottom = |node| {
+            let rect = rect_of(&tree, node);
+            rect.y + rect.height
+        };
+        assert_eq!(bottom(items[0]), bottom(items[2]));
+        assert_eq!(bottom(items[1]), bottom(items[3]));
+        assert_eq!(bottom(items[0]) - rect_of(&tree, grid).y, 38.);
+    }
+
+    #[test]
+    fn subgrid_measures_wrapped_descendants_inside_padding() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:100px",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(&mut doc, sub, "style",
+            "display:grid;grid-row:span 2;grid-template-rows:subgrid;padding:0 30px;overflow:hidden");
+        let first = doc.append_element(sub, "div");
+        let text = doc.append_element(first, "div");
+        set_attr(&mut doc, text, "style", "font-size:10px;line-height:16px");
+        doc.append_child(text, dom::NodeData::Text("hello hello hello hello".into()));
+        let footer = doc.append_element(sub, "div");
+        set_attr(&mut doc, footer, "style", "height:12px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert!(rect(text).height > 16.);
+        assert_eq!(rect(footer).y, rect(text).y + rect(text).height);
+        assert_eq!(rect(grid).height, rect(text).height + 12.);
+    }
+
+    #[test]
+    fn absolute_grid_alignment_can_overflow_a_track_inside_the_padding_box() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "position:relative;display:grid;width:80px;height:50px;grid:10px 20px / 20px 40px",
+        );
+        let child = doc.append_element(grid, "div");
+        set_attr(&mut doc, child, "style",
+            "position:absolute;grid-area:2/2/3/3;width:50px;height:30px;justify-self:safe end;align-self:safe center");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(child).x - rect(grid).x, 10.);
+        assert_eq!(rect(child).y - rect(grid).y, 5.);
+    }
+
+    #[test]
     fn nested_row_subgrid_minimum_includes_child_padding_and_text() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
@@ -12386,6 +13156,41 @@ mod tests {
     }
 
     #[test]
+    fn orthogonal_lane_subgrid_transfers_row_size_through_nested_borders() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;grid-template-rows:120px;width:max-content",
+        );
+        let vertical = doc.append_element(grid, "div");
+        set_attr(&mut doc, vertical, "style", "display:grid-lanes;writing-mode:vertical-lr;grid-template-columns:subgrid;border:3px solid");
+        let sub = doc.append_element(vertical, "div");
+        set_attr(&mut doc, sub, "style", "display:grid;writing-mode:horizontal-tb;grid-template-rows:subgrid;grid-template-columns:auto 15px;border:2px solid");
+        let square = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            square,
+            "style",
+            "aspect-ratio:1;min-height:0;min-width:0",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let width = |id| {
+            find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+                .width
+        };
+        assert_eq!(width(square), 110.);
+        assert_eq!(width(vertical), 129.);
+        assert_eq!(width(grid), 135.);
+    }
+
+    #[test]
     fn subgrid_transfers_shared_height_to_intrinsic_column() {
         for rule in ["align-self:stretch", "height:100%"] {
             let mut doc = dom::Document::new();
@@ -12459,6 +13264,70 @@ mod tests {
     }
 
     #[test]
+    fn subgrid_padding_past_last_track_keeps_positioned_outer_line() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;grid-template-columns:repeat(3, 20px)",
+        );
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid;position:relative;grid-column:1/-1;grid-template-columns:subgrid;padding-right:25px",
+        );
+        let item = doc.append_element(sub, "div");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "position:absolute;left:0;right:0;grid-column:1/-1",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let rect = |node| {
+            find_box(&root, &|b| b.node == Some(node))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!((rect(item).x - rect(sub).x, rect(item).width), (0., 35.));
+    }
+
+    #[test]
+    fn inherited_named_area_packs_lane_items_together_during_intrinsic_sizing() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid-lanes;width:max-content;grid-template-rows:10px 20px 30px;grid-template-areas:'.' 'slot' '.'");
+        let sub = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            sub,
+            "style",
+            "display:grid-lanes;grid-template-rows:subgrid;grid-row:2/4;column-gap:3px",
+        );
+        for width in [15, 25] {
+            let item = doc.append_element(sub, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("grid-area:slot;width:{width}px"),
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        for id in [grid, sub] {
+            let node = find_box(&root, &|b| b.node == Some(id)).unwrap();
+            assert_eq!(node.dimensions.content.width, 43.);
+        }
+    }
+
+    #[test]
     fn subgrid_named_lines_place_contributions_before_track_sizing() {
         for (axis, placement, index) in [("columns", "column", 0), ("rows", "row", 1)] {
             let mut doc = dom::Document::new();
@@ -12518,6 +13387,28 @@ mod tests {
     }
 
     #[test]
+    fn percentage_columns_resolve_after_the_min_content_constraint() {
+        for property in ["grid-auto-columns", "grid-template-columns"] {
+            for (track, expected) in [("25%", 6.), ("minmax(25%,max-content)", 24.)] {
+                let mut doc = dom::Document::new();
+                let grid = doc.append_element(doc.root(), "div");
+                set_attr(
+                    &mut doc,
+                    grid,
+                    "style",
+                    &format!("display:grid;width:min-content;font-size:10px;{property}:{track}"),
+                );
+                let child = doc.append_element(grid, "div");
+                doc.append_child(child, dom::NodeData::Text("XXXX XX".into()));
+                let styles = style::cascade(&doc, &[]);
+                let root = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+                assert_eq!(rect_of(&root, grid).width, 24.);
+                assert_eq!(rect_of(&root, child).width, expected);
+            }
+        }
+    }
+
+    #[test]
     fn grid_resolves_relative_tracks_against_its_own_content_box() {
         let mut doc = dom::Document::new();
         let grid = doc.append_element(doc.root(), "div");
@@ -12528,6 +13419,48 @@ mod tests {
         let tree = layout_document(&doc, &styles, 800., 700., &Stub, &HashMap::new(), None);
         assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 130.);
         assert_eq!(rect_of(&tree, item).height, 100.);
+    }
+
+    #[test]
+    fn vertical_grid_fieldset_baseline_skips_the_legend() {
+        for (alignment, expected) in [("first baseline", 25.), ("last baseline", 45.)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, grid, "style", &format!("display:grid;writing-mode:vertical-lr;grid-auto-flow:column;line-height:0;align-items:{alignment}"));
+            let sibling = doc.append_element(grid, "div");
+            let fieldset = doc.append_element(grid, "fieldset");
+            set_attr(
+                &mut doc,
+                fieldset,
+                "style",
+                "margin:0;border:10px solid;padding:10px",
+            );
+            let legend = doc.append_element(fieldset, "legend");
+            for (parent, size, line_break) in [
+                (sibling, 30, false),
+                (legend, 20, false),
+                (fieldset, 20, true),
+                (fieldset, 20, false),
+            ] {
+                let span = doc.append_element(parent, "span");
+                set_attr(
+                    &mut doc,
+                    span,
+                    "style",
+                    &format!("display:inline-block;width:{size}px;height:{size}px"),
+                );
+                if line_break {
+                    doc.append_element(fieldset, "br");
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, sibling).x - rect_of(&tree, fieldset).x,
+                expected,
+                "{alignment}"
+            );
+        }
     }
 
     #[test]
@@ -12554,6 +13487,54 @@ mod tests {
         let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
         for item in items {
             assert_eq!(rect_of(&tree, item).x - rect_of(&tree, grid).x, 50.);
+        }
+    }
+
+    #[test]
+    fn vertical_inline_grid_exports_the_baseline_aligned_item() {
+        for mode in ["vertical-lr", "vertical-rl"] {
+            let mut doc = dom::Document::new();
+            let wrapper = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                wrapper,
+                "style",
+                &format!("writing-mode:{mode};text-orientation:sideways;line-height:0"),
+            );
+            let marker = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                marker,
+                "style",
+                "display:inline-block;width:20px;height:10px",
+            );
+            let grid = doc.append_element(wrapper, "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:inline-grid;grid-auto-flow:column",
+            );
+            let mut aligned = None;
+            for (width, align) in [(150, "start"), (75, "baseline"), (100, "start")] {
+                let item = doc.append_element(grid, "div");
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("width:{width}px;height:50px;align-self:{align}"),
+                );
+                if align == "baseline" {
+                    aligned = Some(item);
+                }
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 400., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, marker).x,
+                rect_of(&tree, aligned.unwrap()).x,
+                "{mode}"
+            );
         }
     }
 

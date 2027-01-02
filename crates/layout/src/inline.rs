@@ -184,6 +184,7 @@ pub(crate) fn layout_inline_children(
     let mut cleared_bottom = content.y;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        atomic_start: Option<f32>,
         last_break: (usize, f32, f32, f32),
         empty_strut: LineStrut,
         soft_wrap: bool,
@@ -285,6 +286,7 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                atomic_start: None,
                 last_break: std::mem::take(&mut last_break),
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: false,
@@ -483,8 +485,11 @@ pub(crate) fn layout_inline_children(
         // Max-content sizing and line filling add fractional edges in different
         // orders. Allow for floating-point roundoff at an exact fit.
         let overflow = cursor_x + space_w + group.map_or(w, |&(width, _)| width) - line_avail;
-        if can_wrap && !cur.is_empty() && (move_word || overflow > f32::EPSILON * line_avail) {
+        // A track assembled from fractional sizes can lose a few ulps
+        // when adding its parts and subtracting borders and padding.
+        if can_wrap && !cur.is_empty() && (move_word || overflow > 4. * f32::EPSILON * line_avail) {
             lines.push(PlacedLine {
+                atomic_start: None,
                 last_break: std::mem::take(&mut last_break),
                 empty_strut: std::mem::take(&mut empty_strut),
                 soft_wrap: true,
@@ -611,6 +616,7 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            atomic_start: None,
             last_break: std::mem::take(&mut last_break),
             empty_strut,
             soft_wrap: false,
@@ -847,30 +853,6 @@ pub(crate) fn layout_inline_children(
                 )
             }
         };
-        let block_size: f32 = lines.iter().map(line_h).sum();
-        let mut inline_size = lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| l.width + if i == 0 { text_indent } else { 0. })
-            .fold(0., f32::max);
-        if content.height == 0. && lines.iter().any(|line| line.soft_wrap) {
-            inline_size = inline_size.max(avail);
-        }
-        // Opposing insets already resolved the physical block size, even
-        // when their available space was clamped to zero.
-        let stretched = is_out_of_flow(boxx, styles)
-            && style_of(boxx, styles).is_some_and(|s| {
-                s.left_spec.resolve_px(0.).or(s.left).is_some()
-                    && s.right_spec.resolve_px(0.).or(s.right).is_some()
-            });
-        if !stretched
-            && boxx.textarea_grid.is_none()
-            && boxx.input_size.is_none()
-            && explicit_width(boxx, styles).is_none()
-            && style_of(boxx, styles).is_none_or(|cs| cs.width_pct.is_none())
-        {
-            boxx.dimensions.content.width = block_size;
-        }
         let sideways_lr = writing_mode == style::WritingMode::SidewaysLr;
         // Line-over points right in both vertical modes. Sideways-lr
         // rotates the line in the opposite direction.
@@ -884,10 +866,10 @@ pub(crate) fn layout_inline_children(
         let baseline_delta = |s: &PaintStyle| {
             if alphabetic {
                 s.font_size * 0.5
-                    - measurer.line_baseline(
+                    - crate::intrinsic::sideways_ascent(
                         s.font_size,
                         s.font_family.as_deref(),
-                        Some(s.font_size),
+                        measurer,
                     )
             } else {
                 0.
@@ -900,6 +882,13 @@ pub(crate) fn layout_inline_children(
                 && !child.style.clips_overflow
                 && !child.children.is_empty()
             {
+                if let Some(base) = child
+                    .grid_geometry
+                    .as_ref()
+                    .and_then(|g| g.vertical_baselines[0])
+                {
+                    return child.dimensions.content.x - mb.x + base;
+                }
                 // Tables export the first row's baseline. An inline block
                 // instead exports its last in-flow line.
                 let first = is_inline_table(child, styles);
@@ -927,6 +916,54 @@ pub(crate) fn layout_inline_children(
                 mb.width * 0.5
             }
         };
+        // An inline that sets the greatest ascent may differ from
+        // the one that sets the greatest descent. Reserve both before
+        // computing the container width and the line origins.
+        for line in &mut lines {
+            let mut left = f32::NEG_INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for (item, _) in &line.items {
+                if let InlineItem::Atomic(b) = item {
+                    if b.style.vertical_align == style::VerticalAlign::Baseline {
+                        let base = atomic_base(b);
+                        left = left.max(base);
+                        right = right.max(b.dimensions.margin_box().width - base);
+                    }
+                }
+            }
+            if left.is_finite() {
+                line.height = line.height.max(left + right);
+                line.atomic_start = Some(if writing_mode.block_reversed() {
+                    right
+                } else {
+                    left
+                });
+            }
+        }
+        let block_size: f32 = lines.iter().map(line_h).sum();
+        let mut inline_size = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| l.width + if i == 0 { text_indent } else { 0. })
+            .fold(0., f32::max);
+        if content.height == 0. && lines.iter().any(|line| line.soft_wrap) {
+            inline_size = inline_size.max(avail);
+        }
+        // Opposing insets already resolved the physical block size, even
+        // when their available space was clamped to zero.
+        let stretched = is_out_of_flow(boxx, styles)
+            && style_of(boxx, styles).is_some_and(|s| {
+                s.left_spec.resolve_px(0.).or(s.left).is_some()
+                    && s.right_spec.resolve_px(0.).or(s.right).is_some()
+            });
+        if !stretched
+            && boxx.textarea_grid.is_none()
+            && boxx.input_size.is_none()
+            && explicit_width(boxx, styles).is_none()
+            && style_of(boxx, styles).is_none_or(|cs| cs.width_pct.is_none())
+        {
+            boxx.dimensions.content.width = block_size;
+        }
         let mut block_cursor = 0.;
         let extent = if content.height > 0. {
             content.height
@@ -959,14 +996,12 @@ pub(crate) fn layout_inline_children(
                     }
                 }
             }
-            for (item, _) in &line.items {
-                if let InlineItem::Atomic(b) = item {
-                    if b.style.vertical_align == style::VerticalAlign::Baseline {
-                        let width = b.dimensions.margin_box().width;
-                        let origin = (lh - width) * 0.5;
-                        center = origin + atomic_base(b);
-                    }
-                }
+            if let Some(distance) = line.atomic_start {
+                center = if writing_mode.block_reversed() {
+                    lh - distance
+                } else {
+                    distance
+                };
             }
             let indent = if index == 0 { text_indent } else { 0. };
             let mut free = extent - indent - line.width;
@@ -1178,7 +1213,11 @@ pub(crate) fn layout_inline_children(
         let lh = if line.height > 0.0 || zero_strut {
             line.height
         } else {
-            measurer.line_height(line_font, None)
+            // An empty atomic box still creates a line governed by
+            // the parent's computed line-height.
+            boxx.style
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(line_font, None))
         };
         // Middle-aligned boxes use the line's final baseline, after
         // measuring the ascents of adjacent baseline-aligned boxes.
@@ -1834,10 +1873,14 @@ fn align_inline_blocks(
             crate::flex::flex_item_baseline(b, false, false, styles, &line_baseline)
         } else if inline_block(b) && !b.style.clips_overflow && !b.style.vertical_flow {
             // An inline table contributes the first row's baseline (§17.5.3).
-            let n = if is_inline_table(b, styles) {
-                1
-            } else {
-                u32::MAX
+            let source = style_of(b, styles)
+                .and_then(|s| s.extra_properties.get("baseline-source"))
+                .map(String::as_str);
+            let n = match source {
+                Some("first") => 1,
+                Some("last") => u32::MAX,
+                _ if is_inline_table(b, styles) => 1,
+                _ => u32::MAX,
             };
             b.middle_baseline
                 .map(|offset| b.dimensions.content.y + offset)
@@ -2678,7 +2721,22 @@ fn collect_inline_items(
                             + m.right;
                     preferred.min(cb_width.max(minimum))
                 } else if preferred > cb_width
-                    && display_of(&child, styles) == style::Display::InlineBlock
+                    && (display_of(&child, styles) == style::Display::InlineBlock
+                        || style_of(&child, styles).is_some_and(|s| {
+                            // A single automatic grid column can shrink to the
+                            // longest unbreakable run just like an inline block.
+                            s.display == style::Display::InlineGrid
+                                && !s.width_max_content
+                                && s.grid_template_columns.is_empty()
+                                && s.grid_auto_columns
+                                    .iter()
+                                    .all(|t| *t == style::TrackSize::Auto)
+                                && !s.grid_lanes
+                                && !s
+                                    .extra_properties
+                                    .get("grid-auto-flow")
+                                    .is_some_and(|v| v.starts_with("column"))
+                        }))
                 {
                     let minimum = crate::table::cell_min_content_width(&child, styles, measurer)
                         + m.left

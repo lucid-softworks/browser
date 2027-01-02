@@ -683,6 +683,8 @@ pub struct ComputedStyle {
     /// `clip`). Such a box is a *scroll container* / scrollport — the containing block against which a
     /// `position: sticky` descendant's inset percentages resolve (CSSOM resolved value). Not inherited.
     pub overflow_scrollport: bool,
+    /// Authored vertical scrollbar width and horizontal scrollbar height.
+    pub scrollbar_dimensions: [Option<f32>; 2],
 
     // --- Table properties ---
     /// `border-collapse` (`separate` default | `collapse`). On a `display: table`, `Collapse`

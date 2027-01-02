@@ -892,21 +892,27 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
-    let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
+    let (mut computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
     let vector_sizes = vector_image_sizes(images);
-    let mut root = layout::layout_document_with_images(
-        doc,
-        &computed,
-        vw,
-        vh,
-        &measurer,
-        layout::ImageMetrics {
-            sizes: &intrinsic_sizes,
-            generated: &HashMap::new(),
-            vector_sizes: &vector_sizes,
-        },
-        None,
-    );
+    let measure = |map: &HashMap<dom::NodeId, style::ComputedStyle>| {
+        layout::layout_document_with_images(
+            doc,
+            map,
+            vw,
+            vh,
+            &measurer,
+            layout::ImageMetrics {
+                sizes: &intrinsic_sizes,
+                generated: &HashMap::new(),
+                vector_sizes: &vector_sizes,
+            },
+            None,
+        )
+    };
+    style::resolve_size_queries(doc, styles, &mut computed, |map| {
+        layout::query_sizes(&measure(map), map)
+    });
+    let mut root = measure(&computed);
     // CSS px → device px, matching `ensure_layout`. `collect_node_rects` below then yields device px,
     // which the `inv` (1/scale) factor converts back to the CSS px the JS session stores.
     scale_layout_tree(&mut root, scale);

@@ -467,10 +467,30 @@ fn order_subtree(
         })
     {
         let port = boxx.dimensions.padding_box();
-        let edge = port.x + port.width;
-        let range = overflow_right(boxx, styles, edge, false) - edge;
+        let cs = crate::style_of(boxx, styles).unwrap();
+        let gutter = cs.scrollbar_gutters(false, boxx.style.auto_scrollbar);
+        let reversed = if cs.writing_mode == style::WritingMode::HorizontalTb {
+            cs.used_direction() == style::Direction::Rtl
+        } else {
+            cs.writing_mode.block_reversed()
+        };
+        // A reverse scrollport starts at its right client edge and
+        // exposes overflow to its left, including positioned children.
+        let edge = port.x + port.width - gutter.right;
+        let client = (port.width - gutter.left - gutter.right).max(0.);
+        let basis = if reversed { client } else { edge };
+        // Include unoccupied grid tracks and end padding in the
+        // scroll range, even if the last item ends before the track.
+        let track_overflow = boxx.grid_geometry.as_ref().map_or(0., |grid| {
+            grid.physical_track_end()[0] - boxx.dimensions.content.width
+                + gutter.left
+                + gutter.right
+        });
+        let range = (overflow_right(boxx, styles, basis, reversed.then_some(edge)) - basis)
+            .max(track_overflow);
         if let Some(extras) = boxx.style.extras.as_deref_mut() {
-            extras.horizontal_scroll = (range > 1.).then_some((range, 0.));
+            extras.horizontal_scroll =
+                (range > 1.).then_some((range, if reversed { range } else { 0. }));
         }
     }
     let phases =
@@ -770,16 +790,16 @@ pub fn document_scroll_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
     let reversed = root.viewport_reversed_x;
-    overflow_right(root, styles, root.dimensions.margin_box().width, reversed)
+    let width = root.dimensions.margin_box().width;
+    overflow_right(root, styles, width, reversed.then_some(width))
 }
 
 fn overflow_right(
     root: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     mut right: f32,
-    reversed: bool,
+    reversed_origin: Option<f32>,
 ) -> f32 {
-    let origin = right;
     let mut pending: Vec<_> = root.children.iter().collect();
     while let Some(b) = pending.pop() {
         let style = crate::style_of(b, styles);
@@ -806,7 +826,7 @@ fn overflow_right(
         .is_some_and(|s| s.display == style::Display::Inline && !s.display_block);
         if !synthetic_inline {
             let rect = b.dimensions.border_box();
-            right = right.max(if reversed {
+            right = right.max(if let Some(origin) = reversed_origin {
                 origin - rect.x
             } else {
                 rect.x + rect.width
@@ -966,7 +986,7 @@ fn scaled_rects(
     let mut pending = vec![root];
     while let Some(b) = pending.pop() {
         pending.extend(b.children.iter());
-        if !b.style.clips_overflow || b.children.is_empty() {
+        if !b.style.clips_overflow || (b.children.is_empty() && b.grid_geometry.is_none()) {
             continue;
         }
         let Some(owner) = b.node.or_else(|| b.style.extras.as_deref()?.scroll_owner) else {

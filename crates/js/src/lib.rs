@@ -5741,6 +5741,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_container_query_updates_after_resizing_the_parent() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            document.body.innerHTML = '<style>#panel{height:12px}@container (width < 120px){#panel{display:none}}</style><div id="grid" style="display:grid;width:80px"><div style="container-type:inline-size;width:100%"><div id="panel"></div></div></div>';
+            var grid=document.getElementById("grid"), panel=document.getElementById("panel");
+            var results=[getComputedStyle(panel).display,panel.offsetHeight];
+            grid.style.width="160px";
+            results.push(panel.offsetHeight,getComputedStyle(panel).display);
+            grid.style.width="80px";
+            results.push(panel.offsetHeight);
+            results.join("|")
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("none|0|12|block|0"));
+    }
+
+    #[test]
     fn computed_grid_item_minimum_skips_contents_ancestors() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(doc,vec![r#"
@@ -16363,6 +16380,26 @@ mod tests {
             out[0].value.as_deref(),
             Some("auto|visible|auto|hidden|clip|visible")
         );
+    }
+
+    #[test]
+    fn sticky_grid_offsets_use_the_aligned_grid_area() {
+        let doc = html::parse(
+            r#"<body><div style="display:grid;position:relative;overflow:auto;
+                  width:180px;height:140px;grid:60px 80px / 70px 110px">
+                <div style="width:10px;height:10px"></div>
+                <div id="target" style="grid-area:2/2;align-self:center;position:sticky;
+                    top:0;width:20px;height:20px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"const item = document.getElementById("target");
+                    [item.offsetLeft, item.offsetTop].join(",")"#
+                .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("70,90"), "{out:?}");
     }
 
     #[test]

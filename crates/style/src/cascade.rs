@@ -54,7 +54,7 @@ pub fn cascade(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
 ) -> HashMap<dom::NodeId, ComputedStyle> {
-    cascade_document(doc, sheets, None, None).0
+    cascade_document(doc, sheets, None, None, HashMap::new()).0
 }
 
 /// Like [`cascade`], but `os_dark` is the OS appearance for this document (true = Dark), applied
@@ -66,7 +66,7 @@ pub fn cascade_with_root_scheme(
     sheets: &[css::Stylesheet],
     os_dark: bool,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
-    cascade_document(doc, sheets, Some(os_dark), None)
+    cascade_document(doc, sheets, Some(os_dark), None, HashMap::new())
 }
 
 /// Compute styles and the class tests used to match this document. Keep
@@ -76,8 +76,53 @@ pub fn cascade_with_class_dependencies(
     sheets: &[css::Stylesheet],
 ) -> (HashMap<dom::NodeId, ComputedStyle>, Arc<ClassDependencies>) {
     let mut classes = Arc::default();
-    let styles = cascade_document(doc, sheets, None, Some(&mut classes)).0;
+    let styles = cascade_document(doc, sheets, None, Some(&mut classes), HashMap::new()).0;
     (styles, classes)
+}
+
+pub fn has_container_queries(sheets: &[css::Stylesheet]) -> bool {
+    sheets
+        .iter()
+        .any(|sheet| sheet.rules.iter().any(|rule| rule.container.is_some()))
+}
+
+pub fn is_size_container(s: &ComputedStyle) -> bool {
+    s.extra_properties
+        .get("container-type")
+        .is_some_and(|t| matches!(t.as_str(), "inline-size" | "size"))
+}
+
+/// A size query may depend on a percentage, a stretched grid area or
+/// another layout-dependent dimension. Measure the query containers and
+/// cascade their descendants again. Each nesting level can depend on
+/// the preceding one, while size containment isolates the reverse path.
+pub fn resolve_size_queries(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    styles: &mut HashMap<dom::NodeId, ComputedStyle>,
+    mut measure: impl FnMut(
+        &HashMap<dom::NodeId, ComputedStyle>,
+    ) -> (usize, HashMap<dom::NodeId, (f32, f32)>),
+) {
+    if !has_container_queries(sheets) {
+        return;
+    }
+    if !styles.values().any(is_size_container) {
+        return;
+    }
+    let mut previous = HashMap::new();
+    let mut depth = 1;
+    let mut pass = 0;
+    while pass < depth {
+        let (levels, sizes) = measure(styles);
+        depth = depth.max(levels);
+        if sizes == previous {
+            break;
+        }
+        previous = sizes.clone();
+        *styles = cascade_document(doc, sheets, None, None, sizes).0;
+        pass += 1;
+    }
 }
 
 /// The shared cascade body. When `os_dark` is `Some`, update this thread's appearance first;
@@ -87,11 +132,13 @@ pub(crate) fn cascade_document(
     sheets: &[css::Stylesheet],
     os_dark: Option<bool>,
     classes: Option<&mut Arc<ClassDependencies>>,
+    sizes: HashMap<dom::NodeId, (f32, f32)>,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
     }
-    let index = prepare_document(doc, sheets);
+    let mut index = prepare_document(doc, sheets);
+    index.query_sizes = sizes;
     // Each map entry holds a full computed style. Avoid moving these large
     // values during table growth even in small frames. Count only the
     // reachable elements that cascade_node visits, excluding detached trees.
@@ -932,6 +979,7 @@ pub(crate) struct Entry {
 /// Filter media conditions once per cascade. Size queries are evaluated
 /// later because matching elements can have different containers.
 pub(crate) struct SelectorIndex<'a> {
+    query_sizes: HashMap<dom::NodeId, (f32, f32)>,
     // Keep live scope separate from reusable selector buckets.
     scopes: Vec<Option<usize>>,
     scope_runs: HashMap<Option<usize>, Vec<std::ops::Range<usize>>>,
@@ -1571,6 +1619,7 @@ impl<'a> SelectorIndex<'a> {
             }
         }
         SelectorIndex {
+            query_sizes: HashMap::new(),
             layers,
             functions,
             scopes,
@@ -2085,6 +2134,12 @@ pub(crate) fn compute_element_style<'a>(
     let centered_table = el.tag == "table" && parent.text_align == TextAlign::LegacyCenter;
     let aligned_table =
         centered_table || (el.tag == "table" && parent.text_align == TextAlign::LegacyRight);
+    // Keep the parent's authored dimensions intact for inheritance.
+    let query_box = doc
+        .get(node_id)
+        .parent
+        .and_then(|id| index.query_sizes.get(&id))
+        .map_or((parent.width, parent.height), |&(w, h)| (Some(w), Some(h)));
     // Start from inherited values; non-inherited properties get reset below.
     let mut style = ComputedStyle {
         clip_rect: None,
@@ -2199,7 +2254,7 @@ pub(crate) fn compute_element_style<'a>(
                     .get("container-name")
                     .cloned()
                     .unwrap_or_default(),
-                size: (parent.width, parent.height),
+                size: query_box,
                 font_size: parent.font_size,
                 variables: parent.custom_props.clone(),
                 outer: parent.query_containers.clone(),
@@ -2212,11 +2267,11 @@ pub(crate) fn compute_element_style<'a>(
             .get("container-type")
             .map(String::as_str)
         {
-            Some("size") => (parent.width, parent.height),
+            Some("size") => query_box,
             Some("inline-size") if parent.writing_mode == WritingMode::HorizontalTb => {
-                (parent.width, parent.query_size.1)
+                (query_box.0, parent.query_size.1)
             }
-            Some("inline-size") => (parent.query_size.0, parent.height),
+            Some("inline-size") => (parent.query_size.0, query_box.1),
             _ => parent.query_size,
         },
         contain_height: false,
@@ -2236,6 +2291,7 @@ pub(crate) fn compute_element_style<'a>(
         border_current: 15,
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
+        scrollbar_dimensions: [None; 2],
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
         border_collapse: parent.border_collapse,
@@ -2520,6 +2576,7 @@ pub(crate) fn compute_element_style<'a>(
     let mut column_markers = Vec::new();
     let mut current_columns = Vec::new();
     let mut backdrop_matches = Vec::new();
+    let mut scrollbar_matches = Vec::new();
     let mut placeholder_matches = Vec::new();
     let mut first_line_matches = Vec::new();
     let mut first_letter_matches = Vec::new();
@@ -2574,6 +2631,9 @@ pub(crate) fn compute_element_style<'a>(
             Some(PseudoElement::Before) => before_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "backdrop" => backdrop_matches.push(rule),
             Some(PseudoElement::After) => after_matches.push(rule),
+            Some(PseudoElement::Other(key)) if key == "-webkit-scrollbar" => {
+                scrollbar_matches.push(rule)
+            }
             Some(PseudoElement::Other(key)) if key == "placeholder" => {
                 placeholder_matches.push(rule)
             }
@@ -3438,11 +3498,23 @@ pub(crate) fn compute_element_style<'a>(
             .extra_properties
             .get("appearance")
             .is_some_and(|v| v == "none")
-        && !matches
-            .iter()
-            .any(|m| m.decls.iter().any(|(p, _)| p.ends_with("radius")))
+        && !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(p, _)| {
+                    matches!(
+                        p.as_str(),
+                        "background" | "background-color" | "background-image" | "border"
+                    ) || (p.starts_with("border-")
+                        && !matches!(p.as_str(), "border-collapse" | "border-spacing"))
+                })
+        })
     {
         style.border_radius = 3.;
+    }
+    // Single-line input controls pan their value internally. Author
+    // overflow does not turn their outer box into a scrollbar widget.
+    if el.tag == "input" {
+        style.overflow_scrollport = false;
     }
     if el.tag == "select" {
         if let Some(rows) = doc.list_box_rows(node_id) {
@@ -3451,10 +3523,18 @@ pub(crate) fn compute_element_style<'a>(
             let block_size = row_height * rows as f32;
             if style.writing_mode == WritingMode::HorizontalTb {
                 if style.height.is_none() && style.height_pct.is_none() {
-                    style.height = Some(block_size);
+                    style.height = Some(if style.contain_height {
+                        style.contain_intrinsic_height.unwrap_or(block_size)
+                    } else {
+                        block_size
+                    });
                 }
             } else if style.width.is_none() && style.width_pct.is_none() {
-                style.width = Some(block_size);
+                style.width = Some(if style.contain_width {
+                    style.contain_intrinsic_width.unwrap_or(block_size)
+                } else {
+                    block_size
+                });
             }
         }
     }
@@ -3556,6 +3636,15 @@ pub(crate) fn compute_element_style<'a>(
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
 
+    if style.overflow_scrollport || matches!(el.tag.as_str(), "html" | "body") {
+        if let Some(bar) = cascade_pseudo(&style, None, &scrollbar_matches, &vars) {
+            style.scrollbar_dimensions = if bar.display_none {
+                [Some(0.); 2]
+            } else {
+                [bar.width, bar.height]
+            };
+        }
+    }
     // Decorations cross an inline descendant even when it specifies 'none'.
     // Out-of-flow and atomic inline boxes start a separate decoration context.
     style.propagated_underline = propagated_underline(&style, parent);
@@ -3827,6 +3916,7 @@ fn initial_pseudo_style(element_style: &ComputedStyle) -> ComputedStyle {
         .retain(|key, _| !key.starts_with("background-") && !key.starts_with("animation-"));
     ps.mask_image = None;
     ps.overflow_scrollport = false;
+    ps.scrollbar_dimensions = [None; 2];
     ps.extra_properties.remove("overflow-x");
     ps.extra_properties.remove("overflow-y");
     ps.clip_rect = None;

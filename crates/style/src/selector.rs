@@ -1188,6 +1188,7 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
         "selection",
         "backdrop",
         "file-selector-button",
+        "-webkit-scrollbar",
         "grammar-error",
         "spelling-error",
         "target-text",
@@ -3161,6 +3162,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          sup { vertical-align: super }
          q::before { content: open-quote }
          q::after { content: close-quote }
+         marquee { display: inline-block; overflow: hidden; width: 100% }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding-block: 1px; padding-inline: 2px }
          input, textarea, select { text-align: start }
          button { box-sizing: border-box }

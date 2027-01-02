@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn author_button_borders_replace_the_native_bezel() {
+        for (declarations, expected) in [
+            ("color:blue", 3.),
+            ("border:2px solid", 0.),
+            ("background:transparent", 0.),
+            ("border:2px solid;border-radius:8px", 8.),
+        ] {
+            let doc = html::parse(&format!(r#"<button style="{declarations}">ok</button>"#));
+            let map = cascade(&doc, &[]);
+            let button = elem(&doc, |e| e.tag == "button");
+            assert_eq!(map[&button].border_radius, expected, "{declarations}");
+        }
+    }
+
+    #[test]
+    fn logical_margin_pairs_follow_vertical_writing_mode_and_direction() {
+        let doc = html::parse(
+            r#"<div style="writing-mode:vertical-rl;direction:rtl;margin-block:3px 5px;margin-inline:7px auto"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let div = elem(&doc, |e| e.tag == "div");
+        let style = &map[&div];
+        assert_eq!((style.margin.right, style.margin.left), (3., 5.));
+        assert_eq!(style.margin.bottom, 7.);
+        assert_eq!(style.margin_auto, [true, false, false, false]);
+    }
+
+    #[test]
     fn logical_margin_padding_longhands_map_to_physical_sides() {
         // margin-block-start/-end and margin-inline-start/-end (and the padding equivalents) map to
         // physical top/bottom/left/right under the engine's LTR horizontal-tb assumption. A negative
@@ -425,6 +453,21 @@ mod tests {
         assert_eq!(s.margin.right, 9.0);
         assert_eq!(s.padding.top, 11.0);
         assert_eq!(s.padding.right, 13.0);
+    }
+
+    #[test]
+    fn prefixed_text_orientation_inherits_and_cascades_with_unprefixed_values() {
+        let doc = html::parse(
+            r#"<div style="-webkit-text-orientation:sideways">
+           <span></span>
+           <b style="-webkit-text-orientation:upright;text-orientation:mixed"></b>
+        </div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let span = &map[&elem(&doc, |e| e.tag == "span")];
+        assert_eq!(span.get_property("text-orientation"), "sideways");
+        let b = &map[&elem(&doc, |e| e.tag == "b")];
+        assert_eq!(b.get_property("-webkit-text-orientation"), "mixed");
     }
 
     #[test]
@@ -4570,6 +4613,20 @@ mod tests {
             Some(r#""A ." "B C""#)
         );
         assert_eq!(serialize_grid_auto_flow("dense row"), Some("dense"));
+    }
+
+    #[test]
+    fn scrollbar_pseudo_sizes_each_axis_unless_standard_width_overrides() {
+        let sheet = css::parse("div,section {overflow:auto} ::-webkit-scrollbar {width:14px;height:16px} div::-webkit-scrollbar {width:18px} section {scrollbar-width:thin}");
+        let doc = html::parse("<div></div><section></section>");
+        let styles = cascade(&doc, &[sheet]);
+        let div = &styles[&elem(&doc, |e| e.tag == "div")];
+        let section = &styles[&elem(&doc, |e| e.tag == "section")];
+        let edges = div.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (18., 16.));
+        let edges = section.scrollbar_gutters(false, [true, true]);
+        assert_eq!((edges.right, edges.bottom), (6., 6.));
+        assert_eq!(div.scrollbar_gutters(false, [false; 2]).bottom, 0.);
     }
 
     #[test]
