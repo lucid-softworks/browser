@@ -565,6 +565,13 @@ fn layout_block_beside_floats(
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
+        // A block-level select keeps the intrinsic inline size of its
+        // control. Size containment can supply a replacement size.
+        None if boxx.select_width.is_some() && !boxx.style.vertical_flow => style_of(boxx, styles)
+            .filter(|s| s.contain_width)
+            .and_then(|s| s.contain_intrinsic_width)
+            .or(boxx.select_width)
+            .unwrap_or_default(),
         None if orthogonal_horizontal
             || style_of(boxx, styles).is_some_and(|s| s.width_fit_content) =>
         {

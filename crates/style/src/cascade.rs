@@ -3335,10 +3335,18 @@ pub(crate) fn compute_element_style<'a>(
             let block_size = row_height * rows as f32;
             if style.writing_mode == WritingMode::HorizontalTb {
                 if style.height.is_none() && style.height_pct.is_none() {
-                    style.height = Some(block_size);
+                    style.height = Some(if style.contain_height {
+                        style.contain_intrinsic_height.unwrap_or(block_size)
+                    } else {
+                        block_size
+                    });
                 }
             } else if style.width.is_none() && style.width_pct.is_none() {
-                style.width = Some(block_size);
+                style.width = Some(if style.contain_width {
+                    style.contain_intrinsic_width.unwrap_or(block_size)
+                } else {
+                    block_size
+                });
             }
         }
     }
