@@ -171,14 +171,14 @@ fn select(ctx: &mut Ctx, cache: &QueryCache, id: NodeId, selector: &str, all: bo
         let doc = links.as_ref().unwrap_or(&borrowed);
         let target = doc.fragment_target();
         if !all && unshadowed {
-            style::query_first(&doc, id, selector, target)
+            style::query_first(doc, id, selector, target)
         } else if reusable && id == doc.root() {
             state
                 .query_index
                 .borrow_mut()
-                .query(&doc, version, selector, target)
+                .query(doc, version, selector, target)
         } else {
-            style::query_snapshot(&doc, id, selector, target)
+            style::query_snapshot(doc, id, selector, target)
         }
     }
     .ok_or_else(|| environment::exception(ctx, "SyntaxError", "Invalid selector"))?;

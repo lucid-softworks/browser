@@ -1447,6 +1447,7 @@ pub(crate) fn paint_box_opacity(
                         None,
                         None,
                         false,
+                        rotation,
                     );
                 }
                 let run_w = (end_x - x).max(0.0);
