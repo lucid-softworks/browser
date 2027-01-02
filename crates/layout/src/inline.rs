@@ -760,6 +760,13 @@ pub(crate) fn layout_inline_children(
                 && !child.style.clips_overflow
                 && !child.children.is_empty()
             {
+                if let Some(base) = child
+                    .grid_geometry
+                    .as_ref()
+                    .and_then(|g| g.vertical_baselines[0])
+                {
+                    return child.dimensions.content.x - mb.x + base;
+                }
                 // Tables export the first row's baseline. An inline block
                 // instead exports its last in-flow line.
                 let first = is_inline_table(child, styles);
